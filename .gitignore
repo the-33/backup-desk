@@ -5,3 +5,23 @@ __pycache__/
 build/
 dist/
 *.spec
+# Never commit locally generated backup metadata or profiles.
+settings.json
+updates.json
+theme.json
+client.json
+layout.ini
+*.log
+.rodaje-backup/
+*_BACKUP/
+*.part
+*.mov
+*.mp4
+*.wav
+*.mxf
+*.braw
+*.r3d
+
+*.checkpoints
+
+notifications.json

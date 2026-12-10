@@ -1,0 +1,180 @@
+"""Qt smoke tests: run on the Windows build worker or an offscreen Qt installation."""
+import os
+os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+import pytest
+pytest.importorskip('PySide6')
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication
+from rodaje_backup import ui
+from rodaje_backup.config import Profile
+
+
+@pytest.fixture(scope='module')
+def app():
+    instance=QApplication.instance() or QApplication([])
+    instance.setQuitOnLastWindowClosed(False)
+    yield instance
+
+
+def test_native_palette_and_graph(app,monkeypatch):
+    monkeypatch.setattr(ui,'windows_accent',lambda:QColor('#d98c2f'))
+    for theme in ('Claro','Oscuro'):
+        ui.apply_theme(app,theme)
+        assert app.palette().color(QPalette.ColorRole.Highlight).name()=='#d98c2f'
+        assert app.palette().color(QPalette.ColorRole.Base).name() in ('#ffffff','#232323')
+        table=ui.table(['Carpeta','Verificado','Total','Archivos','Progreso'])
+        ui.fill(table,[('VIDEO','1 MB','2 MB','1/2',(50.0,))])
+        table.setCurrentCell(0,0);table.resize(620,140);table.show();app.processEvents()
+        assert not table.viewport().grab().isNull()
+        assert table.item(0,4).data(Qt.ItemDataRole.UserRole)==50.0
+        table.close()
+        graph=ui.SpeedGraph();graph.resize(300,130);graph.sample(12500000);graph.show();app.processEvents()
+        assert not graph.grab().isNull();graph.close()
+
+
+def test_window_layout_and_verification_state(app,tmp_path,monkeypatch):
+    monkeypatch.setattr(ui,'DATA',tmp_path)
+    monkeypatch.setattr(ui,'autostart_enabled',lambda:False)
+    monkeypatch.setattr(ui.MainWindow,'check_update',lambda self:None)
+    window=ui.MainWindow([])
+    try:
+        assert window.windowTitle().startswith('Backup Desk')
+        assert window.main_split.count()==2 and window.sections.count()==3
+        assert window.transfer_split.count()==2
+        profile=Profile('id','Prueba','v','src','src',str(tmp_path))
+        window.profiles=[profile];window.current_id=profile.id
+        d={'phase':'Verificando temporal NAS','nas_online':True,'current':{'phase':'Verificando temporal NAS','file':'video.mov','bytes':100,'total':200,'speed':20},'bytes':200,'verified':0,'files':1,'complete':0}
+        window.snapshots[profile.id]=d;window.render(force=True)
+        assert 'todavía no se muestra en su ruta final' in window.current.text()
+        assert window.file_bar.value()==500 and window.global_bar.value()==0
+        assert window.metrics['speed'].text()=='—'
+        assert not window.activity.isHidden()
+        window.snapshots[profile.id]={**d,'phase':'Esperando disco','stale':True};window.render(force=True)
+        assert 'sin actividad confirmada' in window.current.text()
+        assert window.file_bar.value()==0
+        window.sections.setSizes([100,110,400]);window.save_layout()
+        assert (tmp_path/'layout.ini').exists()
+    finally:
+        window.timer.stop();window.update_timer.stop();window.accent_timer.stop();window.layout_timer.stop()
+        window.closing=True;window.tray.hide();window.close()
+
+
+@pytest.mark.parametrize('theme', ['Claro','Oscuro'])
+@pytest.mark.parametrize('accent', ['#ed0091','#0078d4','#808080'])
+def test_activity_palette_is_vivid_but_not_extreme(app,monkeypatch,theme,accent):
+    monkeypatch.setattr(ui,'windows_accent',lambda:QColor(accent))
+    ui.apply_theme(app,theme)
+    palette=app.palette()
+    base,stripe=ui.activity_colors(palette)
+    assert max(abs(x-y) for x,y in zip(base.getRgb()[:3],QColor(accent).getRgb()[:3]))<=21
+    delta=max(abs(x-y) for x,y in zip(base.getRgb()[:3],stripe.getRgb()[:3]))
+    assert 30<=delta<=77
+    assert base.alpha()==stripe.alpha()==255
+
+
+def test_status_animation_and_activity_position(app,tmp_path,monkeypatch):
+    monkeypatch.setattr(ui,'DATA',tmp_path)
+    monkeypatch.setattr(ui,'autostart_enabled',lambda:False)
+    monkeypatch.setattr(ui.MainWindow,'check_update',lambda self:None)
+    window=ui.MainWindow([])
+    try:
+        window.timer.stop()
+        assert [ui.animated_phase('Escaneando',True,t) for t in (0,.5,.9,1.3)]==['Escaneando.','Escaneando..','Escaneando...','Escaneando.']
+        assert ui.animated_phase('Al día',False,10)=='Al día'
+        profile=Profile('id','Prueba','v','src','src',str(tmp_path));window.profiles=[profile];window.current_id=profile.id
+        window.resize(820,600);window.main_split.setSizes([280,500]);window.show();app.processEvents()
+        assert not window.phase.wordWrap()
+        assert window.activity.sizePolicy().retainSizeWhenHidden()
+        for phase in ('Escaneando','Comprobando parcial','Comprobando último checkpoint NAS'):
+            window.snapshots[profile.id]={'phase':phase,'nas_online':True,'message':'Comprobación de archivos'}
+            window.render(force=True);app.processEvents()
+            assert not window.activity.isHidden()
+            assert window.activity.geometry().top()>window.message.geometry().bottom()
+            assert window.activity.geometry().left()==window.phase.geometry().left()
+            assert not window.activity.grab().isNull()
+            assert window.phase.toolTip()==phase
+            geometry=lambda: tuple(w.geometry().getRect() for w in (window.phase,window.message,window.activity,window.paths))
+            previous=geometry()
+            for i,elapsed in enumerate((.1,.5,.9)):
+                window._phase_animation_start=ui.time.monotonic()-elapsed
+                window.render(force=True);app.processEvents()
+                assert window.phase.text()==phase+'.'*(i+1)
+                assert geometry()==previous
+        previous_paths=window.paths.geometry().getRect()
+        window.snapshots[profile.id]={'phase':'Al día','nas_online':True,'message':'Comprobación de archivos'};window.render(force=True);app.processEvents()
+        assert window.activity.isHidden()
+        assert window.paths.geometry().getRect()==previous_paths
+        window.snapshots[profile.id]={'phase':'Esperando NAS','nas_online':False,'stale':True};window.render(force=True);assert not window.activity.isHidden()
+    finally:
+        window.timer.stop();window.update_timer.stop();window.accent_timer.stop();window.layout_timer.stop();window.closing=True;window.tray.hide();window.close()
+
+
+def test_theme_changes_on_existing_widgets_and_tray(app,tmp_path,monkeypatch):
+    monkeypatch.setattr(ui,'DATA',tmp_path)
+    monkeypatch.setattr(ui,'autostart_enabled',lambda:False)
+    monkeypatch.setattr(ui.MainWindow,'check_update',lambda self:None)
+    monkeypatch.setattr(ui,'windows_accent',lambda:QColor('#ed0091'))
+    ui.apply_theme(app,'Claro')
+    window=ui.MainWindow([])
+    try:
+        window.timer.stop();window.show();app.processEvents()
+        for theme,fg in [('Oscuro','#ededed'),('Claro','#202020'),('Oscuro','#ededed'),('Claro','#202020')]:
+            ui.apply_theme(app,theme);app.processEvents()
+            for label in [window.title,window.phase,window.footer,window.paths,window.current,*window.metrics.values(),window.tray_phase,window.tray_speed]:
+                assert not label.styleSheet()
+                assert label.palette().color(QPalette.ColorRole.WindowText).name()==fg
+            assert window.groups.palette().color(QPalette.ColorRole.Text).name()==fg
+            assert window.tray_progress.palette().color(QPalette.ColorRole.Highlight).name()=='#ed0091'
+        assert not window.grab().isNull()
+    finally:
+        window.timer.stop();window.update_timer.stop();window.accent_timer.stop();window.layout_timer.stop();window.closing=True;window.tray.hide();window.close()
+
+
+def test_tray_menu_and_status_overlay(app,tmp_path,monkeypatch):
+    monkeypatch.setattr(ui,'DATA',tmp_path)
+    monkeypatch.setattr(ui,'autostart_enabled',lambda:False)
+    monkeypatch.setattr(ui.MainWindow,'check_update',lambda self:None)
+    window=ui.MainWindow([])
+    try:
+        window.timer.stop()
+        a=Profile('a','Idle','v','src','src',str(tmp_path))
+        b=Profile('b','Copy & <test>','v','src','src2',str(tmp_path))
+        window.profiles=[a,b];window.populate('a')
+        window.snapshots[a.id]={'phase':'Al día','nas_online':True,'bytes':100,'verified':100,'files':1,'complete':1}
+        d={'phase':'Copiando','nas_online':True,'bytes':200,'verified':100,'files':2,'complete':1,'source':str(tmp_path),'current':{'phase':'Copiando','file':'a & <b>.mov','bytes':20,'total':100,'speed':5}}
+        window.snapshots[b.id]=d;window.render(force=True)
+        assert window.tray_profile.text()==b.name
+        assert window.tray_progress.value()==500
+        assert '50.0 %' in window.tray.toolTip()
+        assert window.tray_pilot.state=='active'
+        assert not window.tray.icon().pixmap(16,16).isNull()
+        assert window.tray_dest.isEnabled()
+        assert window.tray_source.isEnabled()
+        assert len(window.tray_menu.actions())>=10
+        called=[];window.tray_command(lambda:called.append(window.current_id))
+        assert called==['b']
+        assert window.nas_pilot.state=='ready'
+        assert '&amp; &lt;b&gt;' in window.current.text()
+        window.snapshots[b.id]={**d,'phase':'Esperando NAS','nas_online':False,'stale':True};window.render(force=True)
+        assert window.nas_pilot.state=='error' and window.tray_pilot.state=='error'
+        assert 'último registro' in window.tray_detail.text()
+        assert window.tray_speed.text()=='Velocidad: —'
+        assert window.tray_eta.text()=='Restante: —'
+    finally:
+        window.timer.stop();window.update_timer.stop();window.accent_timer.stop();window.layout_timer.stop();window.closing=True;window.tray.hide();window.close()
+
+
+def test_tray_badge_visible_at_native_sizes(app):
+    from PySide6.QtGui import QImage
+    palette=app.palette()
+    for px in (16,20,24,32,40,48,64):
+        ready=ui.status_icon('ready',palette).pixmap(px,px).toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        error=ui.status_icon('error',palette).pixmap(px,px).toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        # Sizeable status-coloured core, with contrasting outline.
+        pixels=[(x,y) for y in range(px//2,px) for x in range(px//2,px)]
+        green=sum(ready.pixelColor(x,y).name()=='#39b85a' for x,y in pixels)
+        red=sum(error.pixelColor(x,y).name()=='#e34d4d' for x,y in pixels)
+        assert green>=12 and red>=12
+        assert any(ready.pixelColor(x,y).name()=='#f6f6f6' for x,y in pixels), px
+        assert any(ready.pixelColor(x,y).name()=='#202020' for x,y in pixels), px

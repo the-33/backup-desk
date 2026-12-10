@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
+import hashlib
+import struct
 from pathlib import Path
 
 WINDOWS = os.name == 'nt'
@@ -22,6 +24,10 @@ if WINDOWS:
     K.GetDriveTypeW.restype = W.UINT
     K.GetVolumeInformationW.argtypes = [W.LPCWSTR,W.LPWSTR,W.DWORD,C.POINTER(W.DWORD),C.POINTER(W.DWORD),C.POINTER(W.DWORD),W.LPWSTR,W.DWORD]
     K.GetVolumeInformationW.restype = W.BOOL
+    K.DeviceIoControl.argtypes = [W.HANDLE,W.DWORD,W.LPVOID,W.DWORD,W.LPVOID,W.DWORD,C.POINTER(W.DWORD),W.LPVOID]
+    K.DeviceIoControl.restype = W.BOOL
+    K.GetVolumeInformationByHandleW.argtypes = [W.HANDLE,W.LPWSTR,W.DWORD,C.POINTER(W.DWORD),C.POINTER(W.DWORD),C.POINTER(W.DWORD),W.LPWSTR,W.DWORD]
+    K.GetVolumeInformationByHandleW.restype = W.BOOL
     K.MoveFileExW.argtypes = [W.LPCWSTR,W.LPCWSTR,W.DWORD]
     K.MoveFileExW.restype = W.BOOL
     M.WNetGetConnectionW.argtypes = [W.LPCWSTR,W.LPWSTR,C.POINTER(W.DWORD)]
@@ -43,7 +49,7 @@ def win_open(path: Path, access: int, share: int, disposition: int, flags: int, 
     if h == INVALID:
         e = C.get_last_error()
         if e in (32,33):
-            raise BusyFile(f'Archivo ocupado: {path}')
+            raise BusyFile(f'Archivo ocupado (Win32 {e}): {path}')
         raise C.WinError(e)
     try:
         fd = msvcrt.open_osfhandle(h, os.O_BINARY | (os.O_RDONLY if mode == 'rb' else os.O_RDWR))
@@ -93,6 +99,33 @@ def project_lock(path: Path):
                 raise BusyFile(str(path)) from e
             yield f
 
+def project_lock_held(path: Path) -> bool | None:
+    """Probe an existing lock without creating, deleting or writing anything.
+
+    True means an incompatible open/lock, not proof of a particular owner.
+    None means unavailable or indeterminate.
+    """
+    try:
+        if WINDOWS:
+            with win_open(path, 0x80000000, 0, 3, 0x00200000, 'rb'):
+                return False
+        else:
+            import fcntl
+            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            with os.fdopen(fd, 'rb', buffering=0) as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
+    except BusyFile:
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
 @contextlib.contextmanager
 def partial_writer(path: Path):
     if WINDOWS:
@@ -128,6 +161,30 @@ def check_components(path: Path):
         except FileNotFoundError:
             continue
 
+def hardware_id(root: str) -> str:
+    """Best effort physical device serial (some USB bridges don't expose it)."""
+    if not WINDOWS: return ''
+    h=K.CreateFileW('\\\\.\\'+root[:2],0,3,None,3,0,None)
+    if h==INVALID: return ''
+    try:
+        query=C.create_string_buffer(struct.pack('<III',0,0,0))
+        buf=C.create_string_buffer(4096); n=W.DWORD()
+        if not K.DeviceIoControl(h,0x002D1400,query,12,buf,len(buf),C.byref(n),None) or n.value<36: return ''
+        offset=struct.unpack_from('<I',buf.raw,24)[0]
+        if not 36<=offset<n.value: return ''
+        serial=buf.raw[offset:n.value].split(b'\0',1)[0].strip().upper()
+        if len(serial)<4 or len(set(serial))==1 or serial in (b'UNKNOWN',b'123456789',b'1234567890',b'NONE'): return ''
+        return hashlib.sha256(serial).hexdigest()
+    finally: K.CloseHandle(h)
+
+def check_source_handle(f, expected):
+    if not WINDOWS: return
+    serial=W.DWORD(); fs=C.create_unicode_buffer(261)
+    if not K.GetVolumeInformationByHandleW(msvcrt.get_osfhandle(f.fileno()),None,0,C.byref(serial),None,None,fs,len(fs)):
+        raise C.WinError(C.get_last_error())
+    if f'{serial.value:08X}:{fs.value.upper()}'!=expected:
+        raise OSError('El archivo abierto pertenece a otro volumen')
+
 def volume_info(root: str) -> dict:
     if not WINDOWS:
         s = os.stat(root)
@@ -136,7 +193,7 @@ def volume_info(root: str) -> dict:
     serial, maxlen, flags = W.DWORD(), W.DWORD(), W.DWORD()
     if not K.GetVolumeInformationW(root, label, len(label), C.byref(serial), C.byref(maxlen), C.byref(flags), fs, len(fs)):
         raise C.WinError(C.get_last_error())
-    return {'id': f'{serial.value:08X}:{fs.value.upper()}', 'label': label.value or root, 'fs': fs.value, 'root': root}
+    return {'id': f'{serial.value:08X}:{fs.value.upper()}', 'label': label.value or root, 'fs': fs.value, 'root': root, 'hardware_id': hardware_id(root)}
 
 def drives() -> list[dict]:
     if not WINDOWS:

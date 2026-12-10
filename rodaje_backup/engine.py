@@ -1,10 +1,12 @@
 """Non-destructive, resumable backup engine. No GUI dependencies."""
 from __future__ import annotations
 import hashlib, logging, os, shutil, socket, stat, threading, time, uuid
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from . import platform_io as io
+from .checkpoints import Journal, write_all, flush
 from .config import Profile, atomic_json, read_json, safe_relative
 
 BLOCK = 4*1024*1024
@@ -12,12 +14,24 @@ FLUSH = 64*1024*1024
 META = '.rodaje-backup'
 LOG = logging.getLogger(__name__)
 DONE = {'Verificado','Conflicto respaldado'}
-LIVE_PHASES = {'Escaneando','Preparado','Copiando','Leyendo origen','Verificando NAS','Comprobando parcial'}
+LIVE_PHASES = {'Escaneando','Preparado','Copiando','Leyendo origen','Verificando NAS','Comprobando parcial','Comprobando checkpoints','Comprobando último checkpoint NAS','Reparando bloques','Verificando temporal NAS','Verificando copia existente','Guardando temporal','Publicando copia','Registrando verificación','Abriendo origen'}
 STATUS_TTL = 45
-STATUS_INTERVAL = 8
+STATUS_INTERVAL = 2
 
 class Interrupted(Exception): pass
 class Changed(Exception): pass
+class ProjectBusy(Exception): pass
+
+@contextmanager
+def exclusive_project(path):
+    # Only failure to acquire the project lock is a project lock conflict.
+    with ExitStack() as stack:
+        try:
+            lock=stack.enter_context(io.project_lock(path))
+        except io.BusyFile as ex:
+            raise ProjectBusy(str(ex)) from ex
+        yield lock
+
 
 
 def signature(s): return [s.st_size,s.st_mtime_ns]
@@ -30,10 +44,10 @@ def read_exact(f,n):
         out+=extra
     return out
 
-def digest(f, check, report=lambda n:None):
+def digest(f, check, report=lambda n:None, block=None):
     f.seek(0); h=hashlib.sha256(); n=0
     while True:
-        check(); b=f.read(BLOCK)
+        check(); b=f.read(block or BLOCK)
         if not b: break
         h.update(b); n+=len(b); report(n)
     return h.hexdigest(), n
@@ -113,28 +127,44 @@ class Store:
         return d
 
 class Engine:
-    def __init__(self,profile:Profile,emit:Callable[[dict],None],stop=None,paused=None,audit=None):
+    def __init__(self,profile:Profile,emit:Callable[[dict],None],stop=None,paused=None,audit=None,client_id=""):
         self.profile=profile; self.emit=emit
         self.stop=stop or threading.Event(); self.paused=paused or threading.Event(); self.audit=audit or threading.Event()
         self.store=Store(profile.destination); self.seen={}; self.entries=[]; self.scan_errors=[]; self.source=None
         self.current={}; self.last_emit=0.; self.last_shared=0.; self.last_snapshot={}; self.lease=None; self.audit_pending=set(); self.audit_mode=False; self.retries={}
         self.message=''; self.phase='Esperando'; self.last_scan=0.; self._last_source=None
-        self.session=uuid.uuid4().hex; self.last_remote={}
+        self.session=uuid.uuid4().hex; self.client_id=client_id; self.last_remote={}; self.discovery=None; self.finish_file=threading.Event(); self.required_hardware=''
+        self._speed_samples=[]; self._speed_key=None; self.last_full=0.
+        self.block=profile.transfer_block_mib*1024*1024 if profile.transfer_block_mib else BLOCK
     def check(self):
         if self.stop.is_set() or self.paused.is_set(): raise Interrupted()
         if self.lease: self.lease.check()
     def snapshot(self):
         groups={}; states={}; verified=total=0; complete=0; conflicts=0
-        for e in self.entries:
+        entries=list(self.entries)
+        discovery=self.discovery
+        if discovery and discovery[0]==str(self.source) and discovery[1]>self.last_scan:
+            known={e.rel.casefold():i for i,e in enumerate(entries)}
+            # Read-only discovery: never mark new/modified material verified until the main scan.
+            for k,e in discovery[2].items():
+                idx=known.get(k)
+                if idx is None: entries.append(e)
+                elif entries[idx].sig!=e.sig and entries[idx].state!='En curso': entries[idx]=e
+        for e in entries:
             total+=e.size; ok=e.state in DONE; verified+=e.size if ok else 0; complete+=int(ok); conflicts+=int(e.state in ('Conflicto respaldado','Conflicto'))
             states[e.state]=states.get(e.state,0)+1
             parts=e.rel.split('/'); group='/'.join(parts[:min(2,len(parts)-1)]) or '(raíz)'
             g=groups.setdefault(group,{'path':group,'bytes':0,'verified':0,'files':0,'done':0}); g['bytes']+=e.size; g['verified']+=e.size if ok else 0; g['files']+=1; g['done']+=int(ok)
-        return {'schema':1,'project':self.profile.name,'phase':self.phase,'message':self.message,'host':socket.gethostname(),'time':time.time(),'scan_time':self.last_scan,'source':str(self.source or ''),'destination':str(self.profile.destination),'files':len(self.entries),'complete':complete,'bytes':total,'verified':verified,'conflicts':conflicts,'states':states,'groups':sorted(groups.values(),key=lambda g:g['path'].casefold()),'current':dict(self.current),'errors':self.scan_errors[:100],'rows':[vars(e).copy() for e in self.entries],'backups':list((self.store.catalog or {}).values()),'session':self.session,'shared':False}
+        return {'schema':1,'project':self.profile.name,'phase':self.phase,'message':self.message,'host':socket.gethostname(),'time':time.time(),'scan_time':self.last_scan,'source':str(self.source or ''),'destination':str(self.profile.destination),'files':len(entries),'complete':complete,'bytes':total,'verified':verified,'conflicts':conflicts,'states':states,'groups':sorted(groups.values(),key=lambda g:g['path'].casefold()),'current':dict(self.current),'errors':self.scan_errors[:100],'rows':[vars(e).copy() for e in entries],'backups':list((self.store.catalog or {}).values()),'session':self.session,'client_id':self.client_id,'shared':False,'nas_online':True if self.lease else None}
     def update(self,force=False,shared=True):
         now=time.monotonic()
-        if not force and now-self.last_emit<0.7: return
-        self.last_emit=now; d=self.snapshot(); self.last_snapshot=d; self.last_remote={}; self.emit(d)
+        if not force and now-self.last_emit<0.25: return
+        self.last_emit=now
+        if force or not self.last_snapshot or now-self.last_full>=1:
+            d=self.snapshot(); self.last_full=now
+        else:
+            d={**self.last_snapshot,'phase':self.phase,'message':self.message,'time':time.time(),'current':dict(self.current)}
+        self.last_snapshot=d; self.last_remote={}; self.emit(d)
         if shared and self.lease and (now-self.last_shared>=STATUS_INTERVAL or not self.last_shared):
             self.lease.check()
             try:
@@ -143,10 +173,10 @@ class Engine:
                 # Telemetry is best effort; per-file verified manifests are not.
                 LOG.warning('No se pudo publicar estado NAS: %s',ex)
             else: self.last_shared=now
-    def idle(self,phase,message,remote=True):
+    def idle(self,phase,message,remote=True,lock_busy=False):
         self.phase=phase; self.message=message; self.current={}
         d=(self.last_remote or self.last_snapshot or self.snapshot()).copy()
-        online=False; live=False
+        online=None if not remote else False; live=False; lock_state=None; same_host=False; recent=False
         if remote:
             try:
                 io.check_components(self.store.snapshot)
@@ -157,14 +187,28 @@ class Engine:
                     if isinstance(r,dict) and r.get('schema')==1:
                         d=r.copy(); self.last_remote=r.copy(); d['shared']=True
                         age=time.time()-float(r.get('time',0))
-                        live=(-5<=age<=STATUS_TTL and r.get('phase') in LIVE_PHASES)
+                        remote_id=r.get('client_id')
+                        same_host=(remote_id==self.client_id if remote_id and self.client_id else str(r.get('host','')).casefold()==socket.gethostname().casefold())
+                        recent=(-5<=age<=STATUS_TTL and r.get('phase') in LIVE_PHASES)
+                        if recent:
+                            lock_state=True if lock_busy else io.project_lock_held(self.store.meta/'lock')
+                        live=recent and not same_host and bool(r.get('host')) and lock_state is True
             except (OSError,ValueError,TypeError): online=False
-        d.update({'local_phase':phase,'local_message':message,'source':str(self.source or ''),'destination':str(self.profile.destination),'stale':not live,'nas_online':online,'remote_active':live})
+        d.update({'local_phase':phase,'local_message':message,'source':str(self.source or ''),'destination':str(self.profile.destination),'stale':not live,'nas_online':online,'remote_active':live,'lock_busy':lock_busy or lock_state is True})
         if live:
-            d['phase']='Otro ordenador: '+str(d.get('phase','Activo'))
-            d['message']=f"{message} · Actividad reciente en {d.get('host','otro equipo')}."
+            d['phase']='Actividad remota: '+str(d.get('phase','Activo'))
+            d['message']=f"{message} · Último estado reciente de {d.get('host','otro equipo')}; bloqueo SMB ocupado."
         else:
             d['phase']=phase; d['message']=message
+            if lock_busy:
+                if same_host:
+                    d['phase']='Esperando bloqueo de la NAS'
+                    d['message']='El último estado pertenece a este equipo. El bloqueo SMB sigue ocupado; se reintentará sin borrar parciales ni forzar el desbloqueo.'
+                else:
+                    d['phase']='Esperando bloqueo de la NAS'
+                    d['message']='Bloqueo SMB ocupado; no se ha confirmado un equipo activo. Se reintentará automáticamente.'
+            elif recent and not same_host and lock_state is None:
+                d['message'] += ' · Actividad remota sin confirmar.'
         self.emit(d)
     def scan(self):
         errors=[]; entries=[]; visited=set(); now=time.monotonic(); new_seen={}
@@ -204,6 +248,7 @@ class Engine:
                         retry=self.retries.get(k)
                         if retry and retry[0]==e.sig and now<retry[2]: e.state='Error'; e.detail=retry[3]+f' (reintento en {int(retry[2]-now)+1}s)'
                         else: e.state='Pendiente'
+                    else: e.detail=f'Estabilidad: faltan {max(1,int(self.profile.stability_seconds-(now-t)+.999))} s (al escanear)'
                 except (OSError,ValueError,TypeError) as ex:
                     errors.append(f'{rel}: {ex}')
                     if entries and entries[-1].rel==rel: entries[-1].state='Error'; entries[-1].detail=str(ex)
@@ -213,67 +258,166 @@ class Engine:
             self.audit_pending.update(e.rel.casefold() for e in entries); self.audit_mode=False
         self.audit_pending.intersection_update(visited)
     def progress(self,e,phase,n,start,initial=0):
-        self.phase=phase; self.current={'file':e.rel,'phase':phase,'bytes':n,'total':e.size,'speed':max(0,n-initial)/max(.001,time.monotonic()-start)}; self.update()
+        token=(e.rel,phase,start)
+        now=time.monotonic()
+        transition=token!=self._speed_key
+        if transition: self._speed_key=token; self._speed_samples=[(start,initial)]
+        if now-self._speed_samples[-1][0]>=.25: self._speed_samples.append((now,n))
+        self._speed_samples=[v for v in self._speed_samples if now-v[0]<=8] or [(start,initial)]
+        t,b=self._speed_samples[0]; speed=max(0,n-b)/max(.001,now-t)
+        self.phase=phase; self.current={'file':e.rel,'phase':phase,'bytes':n,'total':e.size,'speed':speed}
+        if transition: self.last_shared=0.
+        self.update(force=transition)
     def verify_existing(self,e,source,target,sha=None):
         if not no_link_file(target): return None,sha
         if sha is None:
-            started=time.monotonic(); sha,n=digest(source,self.check,lambda n:self.progress(e,'Leyendo origen',n,started))
+            started=time.monotonic(); self.progress(e,'Leyendo origen',0,started)
+            sha,n=digest(source,self.check,lambda n:self.progress(e,'Leyendo origen',n,started),self.block)
             if n!=e.size or signature(os.fstat(source.fileno()))!=e.sig: raise Changed('Origen modificado durante lectura')
+        started=time.monotonic(); self.progress(e,'Verificando copia existente',0,started)
         with io.stable_reader(target) as f:
-            before=signature(os.fstat(f.fileno())); started=time.monotonic()
+            before=signature(os.fstat(f.fileno()))
             if before[0]!=e.size: return False,sha
-            actual,n=digest(f,self.check,lambda n:self.progress(e,'Verificando NAS',n,started))
+            actual,n=digest(f,self.check,lambda n:self.progress(e,'Verificando copia existente',n,started),self.block)
             if signature(os.fstat(f.fileno()))!=before: raise Changed('El destino ha cambiado')
         return n==e.size and actual==sha,sha
-    def copy_file(self,e,src,final,source_sha=None):
-        part=self.store.parts/(key(e.rel)+'.part'); io.check_components(part)
-        ensure_dir(final.parent)
-        no_link_file(part)
-        h=hashlib.sha256(); offset=0; synced=0; start=time.monotonic(); src.seek(0)
+    def _verify_partial(self,e,part,expected):
+        """One full independent read, computing both file and extent digests."""
+        h=hashlib.sha256(); bad=[]; offset=0; started=time.monotonic()
+        self.progress(e,'Verificando temporal NAS',0,started)
+        with io.stable_reader(part) as f:
+            before=signature(os.fstat(f.fileno()))
+            if before[0]!=e.size: raise Changed('Tamaño del temporal incorrecto')
+            for i,sha in enumerate(expected):
+                chunk=hashlib.sha256(); end=min(e.size,(i+1)*FLUSH)
+                while offset<end:
+                    self.check(); n=min(self.block,end-offset); b=read_exact(f,n)
+                    if len(b)!=n: raise Changed('Temporal acortado durante verificación')
+                    h.update(b); chunk.update(b); offset+=n
+                    self.progress(e,'Verificando temporal NAS',offset,started)
+                if chunk.digest()!=sha: bad.append(i)
+            if offset!=e.size or signature(os.fstat(f.fileno()))!=before:
+                raise Changed('El temporal cambió durante verificación')
+        return h.hexdigest(),bad
+
+    def _repair_partial(self,e,src,part,expected,bad):
+        """Rewrite only damaged 64 MiB extents, never a published file."""
+        started=time.monotonic(); repaired=0
+        work=Entry(e.rel,sum(min(FLUSH,e.size-i*FLUSH) for i in bad),e.mtime)
+        self.progress(work,'Reparando bloques',0,started)
         with io.partial_writer(part) as out:
-            # Never trust a partial or local state: compare prefix against the actual source.
+            if os.fstat(out.fileno()).st_size!=e.size: raise Changed('El temporal cambió antes de reparar')
+            for i in bad:
+                self.check(); offset=i*FLUSH; end=min(e.size,offset+FLUSH)
+                src.seek(offset); out.seek(offset); chunk=hashlib.sha256()
+                while offset<end:
+                    self.check(); n=min(self.block,end-offset); b=read_exact(src,n)
+                    if len(b)!=n: raise Changed('Origen acortado durante reparación')
+                    chunk.update(b); write_all(out,b); offset+=n; repaired+=n
+                    self.progress(work,'Reparando bloques',repaired,started)
+                if chunk.digest()!=expected[i]: raise Changed('Origen modificado durante reparación')
+                flush(out)
+
+    def copy_file(self,e,src,final,source_sha=None):
+        part=self.store.parts/(key(e.rel)+'.part'); journal_path=part.with_suffix('.checkpoints')
+        io.check_components(part); io.check_components(journal_path)
+        ensure_dir(final.parent); no_link_file(part); no_link_file(journal_path)
+        h=hashlib.sha256(); expected=[]; offset=0; src.seek(0)
+        # A recorded extent is a durable hint only. Re-hash the actual source
+        # on every resume, then independently read back ALL NAS bytes.
+        phase=None; started=0.; initial=0
+        def report(name,n,begin=None):
+            nonlocal phase,started,initial
+            if name!=phase:
+                phase=name; started=time.monotonic(); initial=n if begin is None else begin
+                self.progress(e,name,initial,started,initial)
+            if n!=initial: self.progress(e,name,n,started,initial)
+        with io.partial_writer(part) as out, io.partial_writer(journal_path) as jf:
             plen=os.fstat(out.fileno()).st_size
-            while offset<min(plen,e.size):
-                self.check(); n=min(BLOCK,plen-offset,e.size-offset); b=read_exact(src,n); saved=read_exact(out,n)
-                if len(b)!=n: raise Changed('Origen acortado durante reanudación')
-                if b!=saved: break
-                h.update(b); offset+=n; self.progress(e,'Comprobando parcial',offset,start)
-            self.check(); out.seek(offset); out.truncate(offset); src.seek(offset); synced=offset; initial=offset; start=time.monotonic()
-            # Only free space for the remaining suffix is required (server may enforce quotas separately).
-            free=shutil.disk_usage(self.store.dest).free
-            if free<e.size-offset: raise OSError('Espacio insuficiente en NAS')
+            j=Journal(jf,e.size,e.mtime,FLUSH,plen)
+            if shutil.disk_usage(self.store.dest).free<max(0,e.size-plen): raise OSError('Espacio insuficiente en NAS')
+            if plen>e.size: self.check(); out.truncate(e.size); plen=e.size; flush(out)
+            # Save the initial set of hints; the last checkpoint is read back
+            # before copying a suffix. Complete partials go straight to full verification.
+            last_hint=len(j.records)-1
             try:
                 while offset<e.size:
-                    self.check(); b=read_exact(src,min(BLOCK,e.size-offset))
-                    if not b: raise Changed('Origen acortado')
-                    view=memoryview(b)
-                    while view:
-                        written=out.write(view)
-                        if not written: raise OSError('Escritura incompleta')
-                        view=view[written:]
-                    h.update(b); offset+=len(b)
-                    if offset-synced>=FLUSH:
-                        out.flush(); os.fsync(out.fileno()); synced=offset
-                    self.progress(e,'Copiando',offset,start,initial)
-            finally:
-                out.flush(); os.fsync(out.fileno())
+                    self.check(); i=len(expected); end=min(e.size,offset+FLUSH); begin=offset
+                    hint=j.records[i] if i<len(j.records) else None
+                    chunk=hashlib.sha256()
+                    if hint is not None:
+                        # Stream the actual source; no NAS data read for valid old hints.
+                        while offset<end:
+                            self.check(); n=min(self.block,end-offset); b=read_exact(src,n)
+                            if len(b)!=n: raise Changed('Origen acortado durante reanudación')
+                            h.update(b); chunk.update(b); offset+=n
+                            report('Comprobando checkpoints',offset,begin)
+                        sha=chunk.digest()
+                        if sha==hint and i==last_hint and plen<e.size:
+                            out.seek(begin); remote=hashlib.sha256(); remaining=end-begin
+                            report('Comprobando último checkpoint NAS',begin,begin)
+                            while remaining:
+                                self.check(); n=min(self.block,remaining); b=read_exact(out,n)
+                                if len(b)!=n: raise Changed('Temporal acortado durante reanudación')
+                                remote.update(b); remaining-=n
+                                report('Comprobando último checkpoint NAS',end-remaining)
+                            if remote.digest()!=sha: hint=None
+                        if sha!=hint:
+                            # Stale/invalid hint: compare only this extent, repair differences.
+                            pos=begin; src.seek(begin); confirm=hashlib.sha256()
+                            while pos<end:
+                                self.check(); n=min(self.block,end-pos); b=read_exact(src,n)
+                                if len(b)!=n: raise Changed('Origen acortado durante reanudación')
+                                confirm.update(b); out.seek(pos); saved=read_exact(out,n)
+                                if saved!=b:
+                                    report('Copiando',pos,pos); self.check()
+                                    out.seek(pos); write_all(out,b)
+                                    report('Copiando',pos+n)
+                                else: report('Comprobando parcial',pos+n,pos)
+                                pos+=n
+                            if confirm.digest()!=sha: raise Changed('Origen modificado durante reanudación')
+                    else:
+                        while offset<end:
+                            self.check(); n=min(self.block,end-offset); b=read_exact(src,n)
+                            if len(b)!=n: raise Changed('Origen acortado durante copia')
+                            saved=b''
+                            if offset<plen:
+                                out.seek(offset); saved=read_exact(out,min(n,plen-offset))
+                            if saved!=b:
+                                report('Copiando',offset,offset); self.check()
+                                out.seek(offset); write_all(out,b)
+                                report('Copiando',offset+n)
+                            else: report('Comprobando parcial',offset+n,offset)
+                            h.update(b); chunk.update(b); offset+=n
+                        sha=chunk.digest()
+                    self.check(); j.commit(i,sha,out); expected.append(sha)
+                self.progress(e,'Guardando temporal',offset,time.monotonic(),offset)
+            finally: flush(out)
         if signature(os.fstat(src.fileno()))!=e.sig: raise Changed('El origen cambió durante copia')
         sha=h.hexdigest()
         if source_sha is not None and source_sha!=sha: raise Changed('Contenido del origen modificado')
-        with io.stable_reader(part) as f:
-            started=time.monotonic(); actual,n=digest(f,self.check,lambda n:self.progress(e,'Verificando NAS',n,started))
-            if n!=e.size or actual!=sha: raise Changed('Verificación SHA-256 fallida; se conserva parcial para reparar')
+        actual,bad=self._verify_partial(e,part,expected)
+        if bad:
+            self.check(); self._repair_partial(e,src,part,expected,bad)
+            actual,bad=self._verify_partial(e,part,expected)
+        if bad or actual!=sha: raise Changed('Verificación SHA-256 fallida; se conserva parcial para reparar')
         if signature(os.fstat(src.fileno()))!=e.sig: raise Changed('El origen cambió durante verificación')
         self.check(); self.lease.check(force=True)
+        self.progress(e,'Publicando copia',e.size,time.monotonic(),e.size)
         os.utime(part,ns=(e.mtime,e.mtime))
         io.check_components(final); io.publish_no_replace(part,final)
-        # Read final metadata only after atomic publication. Failed manifest writes are recovered by full verification.
+        try: journal_path.unlink(missing_ok=True)
+        except OSError: LOG.warning('No se pudo retirar el checkpoint de %s',e.rel)
         return sha
     def process(self,e):
         p=self.source.joinpath(*safe_relative(e.rel).parts); final=self.store.dest.joinpath(*safe_relative(e.rel).parts)
         io.check_components(p); io.check_components(final); self.check()
-        e.state='En curso'; self.current={'file':e.rel,'phase':'Abriendo','bytes':0,'total':e.size,'speed':0}; self.update(force=True)
+        e.state='En curso'; self.progress(e,'Abriendo origen',0,time.monotonic())
+        if io.WINDOWS:
+            info=io.volume_info(self.source.anchor)
+            if info['id']!=self.profile.volume_id or (self.required_hardware and info.get('hardware_id')!=self.required_hardware): raise Changed('Se ha cambiado el disco de origen')
         with io.stable_reader(p) as src:
+            io.check_source_handle(src,self.profile.volume_id)
             if signature(os.fstat(src.fileno()))!=e.sig: raise Changed('El origen cambió desde el escaneo')
             sha=None; conflict=False; record=self.store.get(e.rel)
             # For audit use recorded target first if it belongs to current signature.
@@ -295,26 +439,40 @@ class Engine:
                     if not ok: raise OSError('La copia de conflicto existente no coincide; intervención manual necesaria')
                     self.check(); self.lease.check(force=True); self.store.save(e,final,sha,True); e.state='Conflicto respaldado'; e.detail=str(final); return
             sha=self.copy_file(e,src,final,sha)
+            self.progress(e,'Registrando verificación',e.size,time.monotonic(),e.size)
             self.lease.check(force=True); self.store.save(e,final,sha,conflict)
             e.state='Conflicto respaldado' if conflict else 'Verificado'; e.detail=str(final) if conflict else ''
     def cycle(self):
         if self.stop.is_set(): return
+        if not self.last_snapshot and not self.last_remote:
+            self.phase='Conectando con NAS'; self.message='Comprobando disponibilidad e identidad del respaldo'; self.update(force=True,shared=False)
         try:
-            self.source=self.profile.resolve()
+            # Read the shared physical fingerprint before taking any write action.
+            disk_path=self.store.meta/'disk.json'
+            io.check_components(disk_path)
+            disk=read_json(disk_path,{})
+            if disk is not None and not isinstance(disk,dict): raise ValueError('Identidad del disco compartida no válida')
+            self.required_hardware=(disk or {}).get('hardware_id','') or self.profile.hardware_id
+            if self.required_hardware and (len(self.required_hardware)!=64 or any(c not in '0123456789abcdef' for c in self.required_hardware)): raise ValueError('Identidad física compartida no válida')
+            self.source=self.profile.resolve(self.required_hardware) if self.required_hardware else self.profile.resolve()
             if str(self.source)!=self._last_source:
-                self.seen.clear(); self.store.catalog=None; self._last_source=str(self.source)
+                self.seen.clear(); self.store.catalog=None; self.discovery=None; self._last_source=str(self.source)
             if self.paused.is_set(): self.seen.clear(); self.idle('Pausado','Pausa manual. No se iniciarán transferencias.'); return
             if self.source is None: self.idle('Esperando disco','Conecta el volumen y la carpeta de origen registrados.'); return
             src=self.source.resolve(); dst=self.profile.destination
             if not self.store.dest.parent.is_dir(): self.idle('Esperando NAS','El directorio de red no está disponible.'); return
             if dst==src or src in dst.parents or dst in src.parents: raise ValueError('Origen y destino se solapan')
             self.store.prepare()
-            with io.project_lock(self.store.meta/'lock') as lock:
+            with exclusive_project(self.store.meta/'lock') as lock:
                 self.lease=Lease(lock); self.lease.check(force=True)
                 try:
                     marker=self.store.meta/'project.json'; saved=read_json(marker)
                     if saved is None: atomic_json(marker,self.profile.identity)
                     elif saved!=self.profile.identity: raise ValueError('El destino ya está asociado a otro disco/carpeta. No se sobrescribirá.')
+                    disk=read_json(disk_path,{})
+                    bound=(disk or {}).get('hardware_id','')
+                    if bound and bound!=self.required_hardware: raise ValueError('Ha cambiado la identidad compartida del disco; se volverá a detectar')
+                    if self.required_hardware and not bound: atomic_json(disk_path,{'hardware_id':self.required_hardware})
                     previous=read_json(self.store.snapshot)
                     if self.store.catalog is None or (previous and previous.get('session')!=self.session):
                         self.store.load_catalog()
@@ -323,6 +481,7 @@ class Engine:
                     self.phase='Preparado'; self.message='Comprobación de archivos'; self.last_shared=0.; self.update(force=True)
                     deadline=time.monotonic()+15
                     for e in self.entries:
+                        if self.finish_file.is_set(): break
                         if e.state!='Pendiente': continue
                         self.check()
                         try: self.process(e); self.audit_pending.discard(e.rel.casefold()); self.retries.pop(e.rel.casefold(),None); self.last_shared=0.
@@ -334,7 +493,7 @@ class Engine:
                         finally: self.current={}
                         self.phase='Preparado'; self.update(force=True)
                         if time.monotonic()>=deadline: break
-                    waiting=any(e.state not in DONE for e in self.entries)
+                    waiting=any(e.state not in DONE for e in self.entries) or any(row['state'] not in DONE for row in self.snapshot()['rows'])
                     self.phase='Al día' if not waiting and not self.scan_errors else 'Pendientes / esperando'
                     self.message='Todos los archivos detectados están respaldados' if self.phase=='Al día' else 'Se volverán a comprobar automáticamente los pendientes y errores'
                     self.last_shared=0.; self.update(force=True)
@@ -344,16 +503,46 @@ class Engine:
                     self.update(force=True)
                     raise
                 finally: self.lease=None
-        except io.BusyFile:
+        except ProjectBusy as ex:
             self.store.catalog=None
-            self.idle('Otro ordenador activo','La NAS tiene una sesión de respaldo exclusiva. Mostrando su último estado.')
+            LOG.info('Bloqueo de respaldo ocupado (%s): %s',self.profile.name,ex)
+            self.idle('Esperando bloqueo de la NAS','Bloqueo SMB ocupado; reintentando.',lock_busy=True)
         except Interrupted:
             self.idle('Pausado' if self.paused.is_set() else 'Deteniendo','El parcial se conserva para continuar.',remote=False)
         except (OSError,ValueError,TypeError) as ex:
-            LOG.warning('Ciclo %s: %s',self.profile.name,ex); self.idle('Esperando / error',str(ex))
+            LOG.warning('Ciclo %s: %s',self.profile.name,ex)
+            if getattr(ex,'winerror',None)==1219:
+                self.idle('Conflicto de credenciales SMB','Windows detecta credenciales incompatibles (1219). Revisa las credenciales de la NAS; se reintentará sin borrar ningún parcial.',remote=False)
+            else: self.idle('Esperando / error',str(ex))
+    def discover(self):
+        """Independent read-only source scan while the transfer thread is busy."""
+        while not self.stop.is_set() and not self.finish_file.is_set():
+            root=self.source
+            if root is not None and not self.paused.is_set():
+                try:
+                    if io.WINDOWS:
+                        info=io.volume_info(root.anchor)
+                        if info['id']!=self.profile.volume_id or (self.required_hardware and info.get('hardware_id')!=self.required_hardware): raise OSError('Disco cambiado')
+                    entries={}
+                    for base,dirs,files in os.walk(root,followlinks=False):
+                        if self.stop.is_set() or self.finish_file.is_set(): return
+                        if self.paused.is_set(): break
+                        b=Path(base)
+                        dirs[:]=[d for d in dirs if d.casefold()!=META.casefold() and not io.is_link(b/d)]
+                        for name in files:
+                            p=b/name
+                            try:
+                                if name.casefold()==META.casefold() or io.is_link(p): continue
+                                rel=p.relative_to(root).as_posix(); safe_relative(rel); st=p.stat(follow_symlinks=False)
+                                if stat.S_ISREG(st.st_mode): entries[rel.casefold()]=Entry(rel,st.st_size,st.st_mtime_ns)
+                            except (OSError,ValueError): continue
+                    if root==self.source and not self.paused.is_set(): self.discovery=(str(root),time.time(),entries)
+                except (OSError,ValueError): pass
+            self.stop.wait(5)
     def run(self):
-        while not self.stop.is_set():
+        scanner=threading.Thread(target=self.discover,daemon=True); scanner.start()
+        while not self.stop.is_set() and not self.finish_file.is_set():
             try: self.cycle()
             except Exception as ex:
                 LOG.exception('Error inesperado en %s',self.profile.name); self.idle('Error',str(ex),remote=False)
-            self.stop.wait(5)
+            self.stop.wait(2 if self.source is None or self.paused.is_set() or self.last_remote else 5)

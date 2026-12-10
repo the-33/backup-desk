@@ -1,0 +1,50 @@
+# Changelog
+
+## 1.3.4 — Native tray badge rasterization
+- Preserve solid light and dark outline pixels at native icon sizes instead of antialiasing away the one-pixel ring.
+- Retain the original strict Qt test and extend it to the dark ring and 40 px; add independent geometry tests.
+- No changes to the backup engine or notification policy.
+
+## 1.3.3 — Quiet scans and visible tray badge
+- Increase the status badge at native tray sizes and add a dark outer edge and light inner ring. Preserve the original application icon.
+- Notify only at the first nonempty locally completed backup, and after new or changed verified content. Deduplicate using relative paths and existing SHA-256 manifests, independently of scan phases and audit timestamps.
+- Persist notification history per local profile/identity/destination across restarts. Routine scans, remote observations, empty inventories and automatic startup are silent.
+- Add notification regression tests and an offscreen Qt badge pixel test. Backup engine and NAS metadata unchanged.
+
+## 1.3.2 — Theme and tray feedback
+- Replace font-only widget style sheets with native Qt fonts; refresh existing widget palettes on live theme/accent changes.
+- Add NAS availability pilot, clearer text hierarchy and separators, and vivid Windows-accent activity stripes.
+- Add status overlay to the existing tray icon, native hover summary and a live context menu with verified progress, transfer/phase speed and ETA.
+- Prioritize profiles with errors/active operations; pin the displayed profile while the tray menu is open. No stale transfer rates or ETA.
+- Add pure presentation tests and Qt regression tests for theme transitions and tray controls. Backup engine and metadata unchanged.
+
+## 1.3.1 — Stable activity layout
+- Give animated status text a full-width, non-wrapping line; its size hint no longer changes panel geometry.
+- Move the compact activity bar under the explanation and retain its layout space when idle.
+- Use muted Windows-accent stripes with modest RGB contrast and slower motion in both themes.
+- Add Qt regression coverage for dot frames, narrow layouts, theme colours and idle transitions.
+
+## 1.3.0 — Durable checkpoints and activity polish
+- Record per-64 MiB SHA-256 checkpoints in a compact, flushed NAS-side journal; resume by hashing the original locally and rereading only the last committed extent and unrecorded suffix in the normal case. Legacy and damaged journals fall back to prefix comparisons.
+- Full independent SHA-256 read-back remains mandatory before publication; locate mismatching extents, repair only those and reverify the complete file.
+- Configurable 1/4/8/16 MiB IO size; shared checkpoint interval remains fixed and project identity unchanged.
+- Compact high-contrast animated stripes beside the phase text, animated dots, and distinct checkpoint, remote comparison and repair states.
+- Regression tests instrument actual partial read/write byte counts and cover torn journals, stale metadata, damaged checkpoints, and interrupted repairs.
+
+## 1.2.0 — Backup Desk
+- Generic product name; retain existing installation, executable, module, release asset and NAS metadata identifiers for compatibility.
+- Classic Qt widgets, neutral light/dark palettes, Windows accent, a single executable icon, adjustable splitters and table columns, and persistent layout.
+- Compact speed plot with labeled axes and activity indicators; separate copy, partial validation, existing-file validation, publishing and manifest phases.
+- Prevent false remote-writer reports: only lock acquisition conflicts are classified as project contention; check recent status, persistent client identity and actual SMB lock before indicating remote activity.
+- Explicit SMB credential conflict state; no automatic deletion of locks, original files or partial backups.
+- Regression tests for verification before publication and resumption after interrupted verification.
+
+## 1.1.0
+- Improved native Qt dashboard, light/dark/system themes, speed chart, roll progress, and estimated remaining copy time.
+- Faster telemetry and separate read-only source discovery while transferring.
+- Volume recognition independent of drive letter, optional physical serial fingerprint shared on NAS, and source-handle validation.
+- Stable GitHub release updates with SHA-256 verification, drain current file before restarting, and preservation of old installation.
+- Windows CI, versioned tags, release archive and standalone installer.
+
+## 1.0.0
+- Initial automatic, non-destructive, resumable backup with shared NAS metadata.

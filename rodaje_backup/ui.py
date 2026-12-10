@@ -1,35 +1,41 @@
 """Desktop application: profiles, monitoring, tray, and automatic backup."""
 from __future__ import annotations
 import json, logging, os, sys, threading, time
-from dataclasses import asdict, replace
+from html import escape
+from dataclasses import replace
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
-from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile
-from PySide6.QtGui import QIcon, QCloseEvent, QAction, QPixmap, QPainter, QColor, QPen
-from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QComboBox,QSpinBox,QFileDialog,QMessageBox,QProgressBar,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QSystemTrayIcon,QMenu,QCheckBox,QPlainTextEdit,QAbstractItemView,QGroupBox)
-from .config import APP, DATA, Profile, load_settings, save_settings, set_autostart, autostart_enabled, atomic_json
+from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile, QFileInfo, QSettings, QRect, QSize
+from PySide6.QtGui import QIcon, QCloseEvent, QAction, QPixmap, QPainter, QColor, QPen, QPalette, QImage
+from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QComboBox,QSpinBox,QFileDialog,QMessageBox,QProgressBar,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QSystemTrayIcon,QMenu,QCheckBox,QPlainTextEdit,QAbstractItemView,QGroupBox,QInputDialog,QStyle,QSplitter,QScrollArea,QFileIconProvider,QStyledItemDelegate,QStyleOptionProgressBar,QSizePolicy,QStyleOptionViewItem,QWidgetAction,QFrame)
+from .config import APP, DATA, Profile, load_settings, save_settings, set_autostart, autostart_enabled, atomic_json, local_client_id
 from . import platform_io as io
 from .engine import Engine, DONE
+from .presentation import size, duration, nas_status, profile_status, tray_summary, tray_badge_pixels
+from .notifications import CompletionNotifications, profile_key
+from . import __version__, updater
 
-
-def size(n):
-    n=float(n or 0)
-    for unit in ('B','KB','MB','GB','TB','PB'):
-        if abs(n)<1000 or unit=='PB': return f'{n:,.1f} {unit}'.replace(',','_').replace('.',',').replace('_','.')
-        n/=1000
-
-def duration(s):
-    if s is None or s<0 or s>86400*365:return '—'
-    s=int(s); h,r=divmod(s,3600); m,ss=divmod(r,60)
-    return (f'{h} h ' if h else '')+(f'{m} min ' if m or h else '')+f'{ss} s'
 
 def dt(t): return time.strftime('%d/%m/%Y %H:%M:%S',time.localtime(t)) if t else '—'
 
+_app_icon=None
 def icon():
-    p=QPixmap(64,64); p.fill(Qt.GlobalColor.transparent)
-    q=QPainter(p); q.setRenderHint(QPainter.RenderHint.Antialiasing); q.setPen(Qt.PenStyle.NoPen); q.setBrush(QColor('#1b687b')); q.drawRoundedRect(3,3,58,58,13,13)
-    q.setBrush(QColor('#e8f4f4')); q.drawRoundedRect(12,16,40,28,5,5); q.setBrush(QColor('#1b687b')); q.drawRect(17,21,30,7); q.drawEllipse(19,34,4,4); q.drawEllipse(26,34,4,4)
-    q.setPen(QPen(QColor('#9be3bc'),5,Qt.PenStyle.SolidLine,Qt.PenCapStyle.RoundCap,Qt.PenJoinStyle.RoundJoin)); q.drawLine(31,47,38,53); q.drawLine(38,53,52,39); q.end(); return QIcon(p)
+    global _app_icon
+    if _app_icon is not None:return _app_icon
+    # The Windows executable supplies the very same icon Explorer uses.
+    if io.WINDOWS and getattr(sys,'frozen',False):
+        candidate=QFileIconProvider().icon(QFileInfo(sys.executable))
+        if not candidate.isNull():
+            _app_icon=candidate;return _app_icon
+    # In source mode use the built executable's icon when available; never draw a second brand.
+    if io.WINDOWS:
+        built=Path(__file__).resolve().parent.parent/'dist'/'RodajeBackup'/'RodajeBackup.exe'
+        if built.is_file():
+            candidate=QFileIconProvider().icon(QFileInfo(str(built)))
+            if not candidate.isNull():
+                _app_icon=candidate;return _app_icon
+    _app_icon=QApplication.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+    return _app_icon
 
 class ProfileDialog(QDialog):
     def __init__(self,parent=None,old=None):
@@ -43,6 +49,9 @@ class ProfileDialog(QDialog):
         self.dest=QLineEdit(old.destination_base if old else 'Z:\\'); self.dest.setPlaceholderText(r'Z:\  o  \\servidor\recurso'); b=QPushButton('Elegir…'); b.clicked.connect(self.pick_dest); r=QHBoxLayout();r.addWidget(self.dest,1);r.addWidget(b);form.addRow('Carpeta base NAS',r)
         form.addRow('Nombre del perfil',self.name)
         self.stability=QSpinBox(); self.stability.setRange(5,3600); self.stability.setSuffix(' s');self.stability.setValue(old.stability_seconds if old else 30);form.addRow('Espera de estabilidad',self.stability)
+        self.block_size=QComboBox()
+        for label,value in [('Automático (4 MiB)',0),('1 MiB',1),('4 MiB',4),('8 MiB',8),('16 MiB',16)]:self.block_size.addItem(label,value)
+        self.block_size.setCurrentIndex(self.block_size.findData(old.transfer_block_mib if old else 0));self.block_size.setToolTip('Tamaño de cada lectura/escritura. Los checkpoints siguen siendo de 64 MiB para poder cambiar de ordenador.');form.addRow('Bloque de transferencia',self.block_size)
         self.preview=QLabel();self.preview.setWordWrap(True);form.addRow('Destino final',self.preview)
         note=QLabel('Las credenciales de la NAS las gestiona Windows. El origen nunca se modifica. Selecciona la misma carpeta en ambos ordenadores o exporta/importa este perfil.');note.setWordWrap(True);layout.addWidget(note)
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(self.finish);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
@@ -54,11 +63,11 @@ class ProfileDialog(QDialog):
                     idx=self.drive.findData(p.anchor if io.WINDOWS else old.local_root)
                     if idx>=0:self.drive.setCurrentIndex(idx)
                     self.src.setText(str(p))
-            except OSError:pass
+            except (OSError,ValueError):pass
         self.update_preview()
     def refresh(self):
         prev=self.drive.currentData();self.drive.blockSignals(True);self.drive.clear()
-        for d in io.drives():self.drive.addItem(f"{d['root']}  ·  {d['label']}  ·  {d['fs']}",d['root'])
+        for d in io.drives():self.drive.addItem(f"{d['root']}  ·  {d['label']}  ·  {d['fs']}  ·  {d['id']}",d['root'])
         idx=self.drive.findData(prev)
         if idx>=0:self.drive.setCurrentIndex(idx)
         self.drive.blockSignals(False)
@@ -89,69 +98,369 @@ class ProfileDialog(QDialog):
             else:
                 if not self.src.text():raise ValueError('Selecciona la carpeta de origen')
                 self.profile=Profile.create(self.src.text(),self.dest.text().strip(),self.name.text().strip(),self.stability.value())
-                if self.old:self.profile=replace(self.profile,id=self.old.id,automatic=self.old.automatic)
+                if self.old:
+                    if self.old.hardware_id and self.profile.hardware_id!=self.old.hardware_id: raise ValueError('El disco seleccionado no coincide con la identidad física del perfil.')
+                    self.profile=replace(self.profile,id=self.old.id,automatic=self.old.automatic)
+            self.profile=replace(self.profile,transfer_block_mib=self.block_size.currentData()).validate()
             self.accept()
         except (OSError,ValueError) as e: QMessageBox.warning(self,APP,str(e))
 
 class Bridge(QObject):
     update=Signal(str,object)
+    release=Signal(object,object)
 
 class Worker:
     def __init__(self,p,bridge):
         self.stop=threading.Event(); self.paused=threading.Event();self.audit=threading.Event()
         if not p.automatic:self.paused.set()
-        self.engine=Engine(p,lambda d:bridge.update.emit(p.id,d),self.stop,self.paused,self.audit)
+        try: client_id=local_client_id()
+        except (OSError,ValueError,TypeError):
+            logging.exception('Identidad local no disponible; se utilizará el nombre del equipo');client_id=''
+        self.engine=Engine(p,lambda d:bridge.update.emit(p.id,d),self.stop,self.paused,self.audit,client_id=client_id)
         self.thread=threading.Thread(target=self.engine.run,name=f'backup-{p.id[:8]}',daemon=True); self.thread.start()
 
 
+class ProgressDelegate(QStyledItemDelegate):
+    def paint(self,painter,option,index):
+        value=index.data(Qt.ItemDataRole.UserRole)
+        if value is None:
+            super().paint(painter,option,index);return
+        # Paint the native cell background (including selection/hover) before its progress.
+        cell=QStyleOptionViewItem(option);self.initStyleOption(cell,index);cell.text=''
+        style=option.widget.style() if option.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem,cell,painter,option.widget)
+        bar=QStyleOptionProgressBar();bar.rect=option.rect.adjusted(4,3,-4,-3)
+        bar.palette=option.palette;bar.state=QStyle.StateFlag.State_Enabled;bar.minimum=0;bar.maximum=1000
+        bar.progress=max(0,min(1000,int(value*10)));bar.text=f'{value:.1f} %';bar.textVisible=True
+        bar.textAlignment=Qt.AlignmentFlag.AlignCenter
+        style.drawControl(QStyle.ControlElement.CE_ProgressBar,bar,painter,option.widget)
+
+
 def table(headers):
-    w=QTableWidget(0,len(headers));w.setHorizontalHeaderLabels(headers);w.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);w.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows);w.setAlternatingRowColors(True);w.verticalHeader().hide();w.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents);w.horizontalHeader().setStretchLastSection(True);return w
+    w=QTableWidget(0,len(headers));w.setHorizontalHeaderLabels(headers);w.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    w.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows);w.setAlternatingRowColors(True);w.verticalHeader().hide();w.verticalHeader().setDefaultSectionSize(24)
+    h=w.horizontalHeader();h.setSectionResizeMode(QHeaderView.ResizeMode.Interactive);h.setSectionsMovable(True);h.setMinimumSectionSize(45);h.setStretchLastSection(False)
+    widths=[240,110,110,100,170] if len(headers)==5 else [320,110,165,300]
+    for i in range(len(headers)):w.setColumnWidth(i,widths[i])
+    if headers[-1]=='Progreso':w.setItemDelegateForColumn(len(headers)-1,ProgressDelegate(w))
+    return w
 
 def fill(w,rows):
+    # Avoid recreating cell widgets, resetting selection or changing column widths on every refresh.
+    if getattr(w,'_rows',None)==rows:return
+    w._rows=rows
+    v=w.verticalScrollBar().value();h=w.horizontalScrollBar().value()
+    selected=w.currentItem();key=w.item(selected.row(),0).text() if selected and w.item(selected.row(),0) else None
     w.setUpdatesEnabled(False)
     try:
         w.setRowCount(len(rows))
         for i,row in enumerate(rows):
             for j,value in enumerate(row):
-                item=QTableWidgetItem(str(value));item.setToolTip(str(value));w.setItem(i,j,item)
+                item=w.item(i,j)
+                if item is None:item=QTableWidgetItem();w.setItem(i,j,item)
+                if isinstance(value,tuple):
+                    pct=value[0];item.setText(f'{pct:.1f} %');item.setData(Qt.ItemDataRole.UserRole,pct);item.setToolTip(item.text())
+                else:
+                    item.setData(Qt.ItemDataRole.UserRole,None);item.setText(str(value));item.setToolTip(str(value))
+        if key is not None:
+            match=next((i for i,row in enumerate(rows) if str(row[0])==key),None)
+            if match is not None:w.setCurrentCell(match,0)
+        w.verticalScrollBar().setValue(v);w.horizontalScrollBar().setValue(h)
     finally:w.setUpdatesEnabled(True)
+
+def blend_color(a,b,weight):
+    """Blend RGB colours without transparency, so contrast is predictable."""
+    return QColor(*(round(x+(y-x)*weight) for x,y in zip(a.getRgb()[:3],b.getRgb()[:3])))
+
+
+def activity_colors(palette):
+    accent=palette.color(QPalette.ColorRole.Highlight)
+    neutral=palette.color(QPalette.ColorRole.Button)
+    base=blend_color(neutral,accent,.92)
+    stripe=blend_color(base,contrast_text(base),.30)
+    return base,stripe
+
+
+class ActivityBar(QWidget):
+    """Vivid accent-tinted stripes with moderate contrast."""
+    def __init__(self,parent=None):
+        super().__init__(parent);self.setFixedSize(108,11)
+        policy=self.sizePolicy();policy.setRetainSizeWhenHidden(True);self.setSizePolicy(policy)
+        self.setAccessibleName('Indicador de actividad');self.setToolTip('Operación o espera en curso; no representa un porcentaje.')
+        self.timer=QTimer(self);self.timer.setInterval(40);self.timer.timeout.connect(self.update)
+    def showEvent(self,event):
+        super().showEvent(event);self.timer.start()
+    def hideEvent(self,event):
+        self.timer.stop();super().hideEvent(event)
+    def paintEvent(self,event):
+        p=QPainter(self);pal=self.palette();base,stripe=activity_colors(pal)
+        p.fillRect(self.rect(),pal.color(QPalette.ColorRole.Mid));inside=self.rect().adjusted(1,1,-1,-1)
+        p.fillRect(inside,base);p.setClipRect(inside)
+        p.setPen(QPen(stripe,4));shift=int(time.monotonic()*24)%12
+        for x in range(-self.height()-12,self.width()+self.height()+12,12):
+            p.drawLine(x+shift,self.height(),x+shift+self.height(),0)
+        p.end()
+
+
+def animated_phase(phase,active,elapsed):
+    return phase.rstrip('.…')+'.'*(1+int(max(0,elapsed)/.4)%3) if active else phase
+
+
+def set_pixel_font(widget,pixels=None,bold=False):
+    font=widget.font()
+    if pixels is not None:font.setPixelSize(pixels)
+    if bold:font.setBold(True)
+    widget.setFont(font)
+
+
+def emphasize(widget,pixels=None):
+    set_pixel_font(widget,pixels,True)
+    return widget
+
+
+def plain_label(text=''):
+    label=QLabel(text);label.setTextFormat(Qt.TextFormat.PlainText)
+    return label
+
+
+def separator():
+    line=QFrame();line.setFrameShape(QFrame.Shape.HLine);line.setFrameShadow(QFrame.Shadow.Sunken)
+    return line
+
+
+PILOT_COLORS={'ready':'#39b85a','active':None,'waiting':'#e5a528','error':'#e34d4d','paused':'#929292','unknown':'#929292'}
+
+
+def pilot_color(state,palette):
+    value=PILOT_COLORS.get(state)
+    return QColor(value) if value else palette.color(QPalette.ColorRole.Highlight)
+
+
+class Pilot(QWidget):
+    def __init__(self,parent=None):
+        super().__init__(parent);self.state='unknown';self.setFixedSize(14,14)
+    def set_state(self,state,description):
+        if self.state!=state:self.state=state;self.update()
+        self.setToolTip(description);self.setAccessibleName(description)
+    def paintEvent(self,event):
+        q=QPainter(self);q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.setPen(QPen(self.palette().color(QPalette.ColorRole.Mid),1));q.setBrush(pilot_color(self.state,self.palette()))
+        q.drawEllipse(self.rect().adjusted(2,2,-2,-2));q.end()
+
+
+def status_icon(state,palette):
+    result=QIcon()
+    # Rasterize each native size independently; antialiasing thin rings can
+    # blend every light pixel into the adjacent dark edge and coloured core.
+    colors={'dark':QColor('#202020'),'light':QColor('#f6f6f6'),
+            'core':pilot_color(state,palette)}
+    for px in (16,20,24,32,40,48,64):
+        pix=icon().pixmap(QSize(px,px));canvas=QPixmap(px,px);canvas.fill(Qt.GlobalColor.transparent)
+        q=QPainter(canvas);q.drawPixmap(QRect(0,0,px,px),pix);q.end()
+        image=canvas.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        for x,y,role in tray_badge_pixels(px):
+            image.setPixelColor(x,y,colors[role])
+        result.addPixmap(QPixmap.fromImage(image))
+    return result
+
 
 class MainWindow(QMainWindow):
     def __init__(self,profiles,tray_start=False):
-        super().__init__();self.profiles=profiles;self.workers={};self.snapshots={};self.bridge=Bridge();self.bridge.update.connect(self.receive);self.closing=False;self.last_render=0;self.last_table=0;self.last_done={};self.current_id=None
-        self.setWindowTitle(APP);self.setWindowIcon(icon());self.resize(1220,820);self.setMinimumSize(820,600)
-        root=QWidget();self.setCentralWidget(root);base=QHBoxLayout(root);base.setContentsMargins(18,18,18,18);base.setSpacing(18)
-        sidebar=QVBoxLayout();base.addLayout(sidebar,0);brand=QLabel('RODAJE\nBACKUP');brand.setStyleSheet('font-size:25px;font-weight:700;letter-spacing:1px;color:#1b687b;');sidebar.addWidget(brand)
-        subtitle=QLabel('Copias verificadas · NAS');subtitle.setStyleSheet('color:gray;');sidebar.addWidget(subtitle)
-        self.list=QListWidget();self.list.setMinimumWidth(210);self.list.setMaximumWidth(260);self.list.currentItemChanged.connect(self.select);sidebar.addWidget(self.list,1)
-        for title,fn in [('Nuevo respaldo',self.add),('Abrir respaldo NAS',self.attach_backup),('Editar perfil',self.edit),('Importar perfil',self.import_profile),('Exportar perfil',self.export_profile),('Quitar perfil',self.remove)]:
+        super().__init__();self.profiles=profiles;self.workers={};self.snapshots={};self.bridge=Bridge();self.bridge.update.connect(self.receive);self.closing=False;self.last_render=0;self.last_table=0;self.completion_notifications=CompletionNotifications(DATA/'notifications.json');self.current_id=None
+        self.setWindowTitle(APP+" · "+__version__);self.setWindowIcon(icon());self.resize(1220,820);self.setMinimumSize(820,600)
+        root=QWidget();self.setCentralWidget(root);base=QHBoxLayout(root);base.setContentsMargins(6,6,6,6);base.setSpacing(4)
+        self.main_split=QSplitter(Qt.Orientation.Horizontal);self.main_split.setHandleWidth(7);base.addWidget(self.main_split)
+        sidewidget=QWidget();sidebar=QVBoxLayout(sidewidget);sidebar.setContentsMargins(5,5,5,5);sidebar.setSpacing(5);self.main_split.addWidget(sidewidget)
+        brand=QHBoxLayout();logo=QLabel();logo.setPixmap(icon().pixmap(32,32));brand.addWidget(logo);brandname=QLabel(APP);emphasize(brandname,18);brand.addWidget(brandname,1);sidebar.addLayout(brand)
+        sidebar.addWidget(QLabel('Perfiles de respaldo'))
+        self.list=QListWidget();self.list.setMinimumWidth(140);self.list.currentItemChanged.connect(self.select);sidebar.addWidget(self.list,1)
+        for title,fn in [('Nuevo respaldo…',self.add),('Abrir respaldo NAS…',self.attach_backup),('Editar perfil…',self.edit),('Importar perfil…',self.import_profile),('Exportar perfil…',self.export_profile),('Quitar perfil',self.remove)]:
             b=QPushButton(title);b.clicked.connect(fn);sidebar.addWidget(b)
         self.startup=QCheckBox('Iniciar con Windows');self.startup.setChecked(autostart_enabled());self.startup.toggled.connect(self.toggle_startup);sidebar.addWidget(self.startup)
-        side=QLabel('Sin borrado ni sobrescritura\nautomáticos del material.');side.setWordWrap(True);side.setStyleSheet('color:gray;font-size:12px');sidebar.addWidget(side)
-        body=QVBoxLayout();base.addLayout(body,1)
-        top=QHBoxLayout();body.addLayout(top);self.title=QLabel('Tus respaldos');self.title.setStyleSheet('font-size:24px;font-weight:700;');top.addWidget(self.title,1)
+        side=QLabel('Sin borrado ni sobrescritura automáticos.');side.setWordWrap(True);sidebar.addWidget(side)
+        right=QWidget();body=QVBoxLayout(right);body.setContentsMargins(4,5,4,5);body.setSpacing(5);self.main_split.addWidget(right);self.main_split.setStretchFactor(1,1);self.main_split.setSizes([210,1000]);self.main_split.setChildrenCollapsible(False)
+        top=QHBoxLayout();body.addLayout(top);self.title=plain_label('Tus respaldos');emphasize(self.title,18);top.addWidget(self.title,1)
         self.pause=QPushButton('Pausar');self.pause.clicked.connect(self.toggle_pause);top.addWidget(self.pause);self.audit=QPushButton('Verificar todo');self.audit.clicked.connect(self.request_audit);top.addWidget(self.audit);self.open_dest=QPushButton('Abrir destino');self.open_dest.clicked.connect(self.open_folder);top.addWidget(self.open_dest)
-        self.phase=QLabel('Crea un perfil para empezar');self.phase.setStyleSheet('font-size:16px;font-weight:600;color:#1b687b');self.phase.setWordWrap(True);body.addWidget(self.phase)
-        self.message=QLabel('');self.message.setWordWrap(True);body.addWidget(self.message)
-        self.paths=QLabel('');self.paths.setWordWrap(True);self.paths.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);body.addWidget(self.paths)
-        cards=QGridLayout();body.addLayout(cards);self.metrics={}
-        for i,(k,t) in enumerate([('bytes','Material verificado'),('files','Archivos verificados'),('speed','Velocidad actual'),('eta','Restante archivo')]):
-            group=QGroupBox(t);v=QVBoxLayout(group);label=QLabel('—');label.setStyleSheet('font-size:20px;font-weight:600;');label.setWordWrap(True);v.addWidget(label);cards.addWidget(group,i//2,i%2);self.metrics[k]=label
-        self.global_bar=QProgressBar();self.global_bar.setRange(0,1000);self.global_bar.setFormat('Sin datos');body.addWidget(self.global_bar)
-        self.current=QLabel('Sin transferencia activa');self.current.setWordWrap(True);body.addWidget(self.current);self.file_bar=QProgressBar();self.file_bar.setRange(0,1000);self.file_bar.setFormat('—');body.addWidget(self.file_bar)
-        self.tabs=QTabWidget();body.addWidget(self.tabs,1)
-        overview=QWidget();ov=QVBoxLayout(overview);self.groups=table(['Carpeta / roll','Verificado','Total','Archivos','Progreso']);ov.addWidget(self.groups);self.states=QLabel('');self.states.setWordWrap(True);ov.addWidget(self.states);self.tabs.addTab(overview,'Carpetas y rolls')
-        files=QWidget();fl=QVBoxLayout(files);filters=QHBoxLayout();self.search=QLineEdit();self.search.setPlaceholderText('Buscar ruta o nombre…');self.search.textChanged.connect(self.render_files);filters.addWidget(self.search,1);self.filter=QComboBox();self.filter.addItems(['Todos','Pendientes','Verificados','Conflictos','Errores']);self.filter.currentTextChanged.connect(self.render_files);filters.addWidget(self.filter);fl.addLayout(filters);self.files=table(['Archivo','Tamaño','Estado','Detalle']);self.files.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch);fl.addWidget(self.files);self.file_note=QLabel('');fl.addWidget(self.file_note);self.tabs.addTab(files,'Archivos')
-        history=QWidget();hl=QVBoxLayout(history);self.history_search=QLineEdit();self.history_search.setPlaceholderText('Buscar en los archivos respaldados…');self.history_search.textChanged.connect(self.render_history);hl.addWidget(self.history_search);self.history=table(['Archivo original','Tamaño','Verificado el','Equipo','Destino / SHA-256']);self.history.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch);hl.addWidget(self.history);self.history_note=QLabel('');self.history_note.setWordWrap(True);hl.addWidget(self.history_note);self.tabs.addTab(history,'Inventario NAS')
+        self.audit.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload));self.open_dest.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        self.sections=QSplitter(Qt.Orientation.Vertical);self.sections.setHandleWidth(7);body.addWidget(self.sections,1)
+        summary=QWidget();summary_layout=QVBoxLayout(summary);summary_layout.setContentsMargins(2,2,2,2);summary_layout.setSpacing(4)
+        # A full-width single line, independent of the animated text's size hint.
+        # Ignored horizontal size policy prevents the dots from resizing the panel.
+        self.phase=QLabel('Crea un perfil para empezar');emphasize(self.phase)
+        self.phase.setTextFormat(Qt.TextFormat.PlainText);self.phase.setWordWrap(False)
+        self.phase.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
+        self.phase.setMinimumWidth(0);summary_layout.addWidget(self.phase)
+        self._phase_animation_key=None;self._phase_animation_start=time.monotonic()
+        self.message=plain_label();self.message.setWordWrap(True);summary_layout.addWidget(self.message)
+        # Reserve the indicator's row even when idle, without showing a fake progress bar.
+        self.activity=ActivityBar();self.activity.hide();summary_layout.addWidget(self.activity,0,Qt.AlignmentFlag.AlignLeft)
+        summary_layout.addWidget(separator());self.paths=QLabel('');self.paths.setTextFormat(Qt.TextFormat.RichText);self.paths.setWordWrap(True);self.paths.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);summary_layout.addWidget(self.paths)
+        metrics=QGroupBox('Estadísticas');cards=QGridLayout(metrics);cards.setContentsMargins(8,8,8,6);cards.setHorizontalSpacing(12);cards.setVerticalSpacing(4);self.metrics={}
+        for i,(k,t) in enumerate([('bytes','Material verificado'),('files','Archivos verificados'),('speed','Velocidad de copia'),('eta','Restante archivo'),('global_eta','Restante de copia estimado'),('nas','Estado NAS')]):
+            name=plain_label(t);label=plain_label('—');emphasize(label,15);label.setWordWrap(True);cards.addWidget(name,(i//3)*2,i%3)
+            if k=='nas':
+                row=QHBoxLayout();row.setContentsMargins(0,0,0,0);row.setSpacing(5);self.nas_pilot=Pilot();row.addWidget(self.nas_pilot);row.addWidget(label,1);cards.addLayout(row,(i//3)*2+1,i%3)
+            else:cards.addWidget(label,(i//3)*2+1,i%3)
+            cards.setColumnStretch(i%3,1);self.metrics[k]=label
+        summary_layout.addWidget(metrics);summary_layout.addStretch(1)
+        self.summary_scroll=QScrollArea();self.summary_scroll.setWidgetResizable(True);self.summary_scroll.setWidget(summary);self.summary_scroll.setFrameShape(QScrollArea.Shape.NoFrame);self.summary_scroll.setMinimumHeight(0);self.sections.addWidget(self.summary_scroll)
+        self.transfer_split=QSplitter(Qt.Orientation.Horizontal);self.transfer_split.setHandleWidth(7);self.sections.addWidget(self.transfer_split)
+        transfer=QWidget();tl=QVBoxLayout(transfer);tl.setContentsMargins(3,3,3,3);tl.setSpacing(5)
+        tl.addWidget(emphasize(QLabel('Progreso total verificado')));self.global_bar=QProgressBar();self.global_bar.setRange(0,1000);self.global_bar.setFormat('Sin datos');tl.addWidget(self.global_bar)
+        tl.addWidget(separator());self.current=QLabel('Sin transferencia activa');self.current.setTextFormat(Qt.TextFormat.RichText);self.current.setWordWrap(True);tl.addWidget(self.current);self.file_bar=QProgressBar();self.file_bar.setRange(0,1000);self.file_bar.setFormat('—');tl.addWidget(self.file_bar);tl.addStretch(1)
+        self.transfer_split.addWidget(transfer);self.speed_graph=SpeedGraph();self.transfer_split.addWidget(self.speed_graph);self.transfer_split.setSizes([570,340]);self.transfer_split.setStretchFactor(0,2);self.transfer_split.setStretchFactor(1,1)
+        self.tabs=QTabWidget();self.sections.addWidget(self.tabs);self.sections.setSizes([205,180,405]);self.sections.setStretchFactor(0,0);self.sections.setStretchFactor(1,0);self.sections.setStretchFactor(2,1)
+        overview=QWidget();ov=QVBoxLayout(overview);ov.setContentsMargins(3,3,3,3);self.groups=table(['Carpeta','Verificado','Total','Archivos','Progreso']);ov.addWidget(self.groups);self.states=QLabel('');self.states.setWordWrap(True);ov.addWidget(self.states);self.tabs.addTab(overview,'Carpetas')
+        files=QWidget();fl=QVBoxLayout(files);fl.setContentsMargins(3,3,3,3);filters=QHBoxLayout();self.search=QLineEdit();self.search.setPlaceholderText('Buscar ruta o nombre…');self.search.textChanged.connect(self.render_files);filters.addWidget(self.search,1);self.filter=QComboBox();self.filter.addItems(['Todos','Pendientes','Verificados','Conflictos','Errores']);self.filter.currentTextChanged.connect(self.render_files);filters.addWidget(self.filter);fl.addLayout(filters);self.files=table(['Archivo','Tamaño','Estado','Detalle']);fl.addWidget(self.files);self.file_note=QLabel('');fl.addWidget(self.file_note);self.tabs.addTab(files,'Archivos')
+        history=QWidget();hl=QVBoxLayout(history);hl.setContentsMargins(3,3,3,3);self.history_search=QLineEdit();self.history_search.setPlaceholderText('Buscar en los archivos respaldados…');self.history_search.textChanged.connect(self.render_history);hl.addWidget(self.history_search);self.history=table(['Archivo original','Tamaño','Verificado el','Equipo','Destino / SHA-256']);self.history.setColumnWidth(2,150);self.history.setColumnWidth(4,350);hl.addWidget(self.history);self.history_note=QLabel('');self.history_note.setWordWrap(True);hl.addWidget(self.history_note);self.tabs.addTab(history,'Inventario NAS')
         self.errors=QPlainTextEdit();self.errors.setReadOnly(True);self.tabs.addTab(self.errors,'Avisos y errores')
         self.logview=QPlainTextEdit();self.logview.setReadOnly(True);self.tabs.addTab(self.logview,'Registro local');self.tabs.currentChanged.connect(self.refresh_tab)
-        self.footer=QLabel('');self.footer.setWordWrap(True);self.footer.setStyleSheet('color:gray;font-size:12px;');body.addWidget(self.footer)
-        self.tray=QSystemTrayIcon(icon(),self);self.tray.setToolTip(APP);menu=QMenu(self);a=menu.addAction('Mostrar aplicación');a.triggered.connect(self.show_window);a=menu.addAction('Salir (detener respaldos)');a.triggered.connect(self.quit);self.tray.setContextMenu(menu);self.tray.activated.connect(lambda reason:self.show_window() if reason==QSystemTrayIcon.ActivationReason.Trigger else None);self.tray.show()
-        self.timer=QTimer(self);self.timer.timeout.connect(self.render);self.timer.start(900)
+        self.footer=plain_label();self.footer.setWordWrap(True);set_pixel_font(self.footer,11);body.addWidget(self.footer)
+        self.layout_settings=QSettings(str(DATA/'layout.ini'),QSettings.Format.IniFormat)
+        self.layout_objects={'sidebar':self.main_split,'sections':self.sections,'transfer':self.transfer_split,'groups':self.groups.horizontalHeader(),'files':self.files.horizontalHeader(),'history':self.history.horizontalHeader()}
+        for name,obj in self.layout_objects.items():
+            saved=self.layout_settings.value(name)
+            if saved is not None:obj.restoreState(saved)
+        self.layout_timer=QTimer(self);self.layout_timer.setSingleShot(True);self.layout_timer.timeout.connect(self.save_layout)
+        for sp in (self.main_split,self.sections,self.transfer_split):sp.splitterMoved.connect(self.schedule_layout)
+        for grid in (self.groups,self.files,self.history):grid.horizontalHeader().sectionResized.connect(self.schedule_layout);grid.horizontalHeader().sectionMoved.connect(self.schedule_layout)
+        geom=self.layout_settings.value('geometry')
+        if geom is not None:self.restoreGeometry(geom)
+        self.create_tray()
+        self.timer=QTimer(self);self.timer.timeout.connect(self.render);self.timer.start(100)
+        self.theme=QComboBox();self.theme.addItems(['Automático','Claro','Oscuro']);self.theme.setCurrentText(load_theme());self.theme.currentTextChanged.connect(self.change_theme);sidebar.addWidget(QLabel('Apariencia'));sidebar.addWidget(self.theme)
+        b=QPushButton('Actualizaciones…');b.clicked.connect(self.update_settings);sidebar.addWidget(b)
+        self.update_note=QLabel('v'+__version__);self.update_note.setWordWrap(True);sidebar.addWidget(self.update_note)
+        self.update_busy=False;self.pending_update=None;self.update_draining=False;self.bridge.release.connect(self.update_result)
+        self.update_timer=QTimer(self);self.update_timer.timeout.connect(self.check_update);self.update_timer.start(15*60*1000);QTimer.singleShot(3000,self.check_update)
+        self.drain_timer=QTimer(self);self.drain_timer.timeout.connect(self.drain_update)
+        self.accent_timer=QTimer(self);self.accent_timer.timeout.connect(self.refresh_theme);self.accent_timer.start(2000)
         self.populate()
         for p in self.profiles:self.workers[p.id]=Worker(p,self.bridge)
         if not tray_start or not self.tray.isVisible():self.show()
-        else:self.tray.showMessage(APP,'Respaldos automáticos en segundo plano.',QSystemTrayIcon.MessageIcon.Information,2500)
+    def create_tray(self):
+        self.tray=QSystemTrayIcon(icon(),self);self.tray.setToolTip(APP);self._tray_icon_key=None;self._tray_tooltip=None
+        self.tray_menu=QMenu(self);self.tray_menu.setToolTipsVisible(True)
+        panel=QWidget();panel.setMinimumWidth(270);panel.setMaximumWidth(360);layout=QVBoxLayout(panel);layout.setContentsMargins(10,8,10,8);layout.setSpacing(4)
+        row=QHBoxLayout();self.tray_pilot=Pilot();row.addWidget(self.tray_pilot);self.tray_profile=emphasize(plain_label(APP));self.tray_profile.setWordWrap(True);row.addWidget(self.tray_profile,1);layout.addLayout(row)
+        self.tray_phase=plain_label('Sin perfiles');self.tray_phase.setWordWrap(True);layout.addWidget(self.tray_phase)
+        self.tray_progress=QProgressBar();self.tray_progress.setRange(0,1000);self.tray_progress.setFormat('Sin datos');layout.addWidget(self.tray_progress)
+        self.tray_detail=plain_label('');self.tray_detail.setWordWrap(True);layout.addWidget(self.tray_detail);self.tray_speed=plain_label('Velocidad: —');layout.addWidget(self.tray_speed);self.tray_eta=plain_label('Restante: —');layout.addWidget(self.tray_eta);self.tray_extra=plain_label('');self.tray_extra.setWordWrap(True);layout.addWidget(self.tray_extra)
+        action=QWidgetAction(self.tray_menu);action.setDefaultWidget(panel);self.tray_menu.addAction(action);self.tray_menu.addSeparator()
+        def add(text,fn):
+            action=self.tray_menu.addAction(text);action.triggered.connect(fn);return action
+        add('Mostrar aplicación',self.show_window)
+        self.tray_pause=add('Pausar perfil mostrado',lambda:self.tray_command(self.toggle_pause))
+        self.tray_dest=add('Abrir destino NAS',lambda:self.tray_command(self.open_folder))
+        self.tray_source=add('Abrir carpeta de origen',lambda:self.tray_command(self.open_source))
+        self.tray_audit=add('Verificar respaldo mostrado…',lambda:self.tray_command(self.request_audit,show=True))
+        self.tray_errors=add('Ver avisos y errores',lambda:self.tray_command(lambda:self.tabs.setCurrentIndex(3),show=True))
+        self.tray_menu.addSeparator();add('Buscar actualizaciones',self.check_update);add('Configurar actualizaciones…',lambda:(self.show_window(),self.update_settings()))
+        self.tray_menu.addSeparator();add('Salir (detener respaldos)',self.quit)
+        self.tray.setContextMenu(self.tray_menu);self.tray_menu.aboutToShow.connect(self.prepare_tray_menu)
+        self.tray.activated.connect(lambda reason:self.show_window() if reason==QSystemTrayIcon.ActivationReason.Trigger else None);self.tray.show()
+    def tray_profile_choice(self):
+        # Do not let a selected idle profile hide a transfer/error in another profile.
+        ranks={'error':4,'active':3,'waiting':2,'paused':1,'ready':0,'unknown':-1}
+        def key(p):return (ranks[profile_status(self.snapshots.get(p.id,{}),not p.automatic)],p.id==self.current_id)
+        return max(self.profiles,key=key,default=None)
+    def prepare_tray_menu(self):
+        self._tray_display_id=None;self.render_tray()
+    def render_tray(self):
+        p=self.tray_profile_choice()
+        if self.tray_menu.isVisible() and getattr(self,'_tray_display_id',None):
+            p=next((x for x in self.profiles if x.id==self._tray_display_id),p)
+        self._tray_display_id=p.id if p else None
+        d=self.snapshots.get(p.id,{}) if p else {};state=profile_status(d,not p.automatic) if p else 'unknown';data=tray_summary(d)
+        phase=('Pausado' if not d and not p.automatic else data['state']) if p else 'Sin perfiles';name=p.name if p else APP
+        # Native tooltip limits vary; put the most useful information first.
+        tooltip=f'{name[:26]}\n{phase[:39]}\n{data["progress"]}\n{data["speed"]} · {data["eta"]}' if p else APP+' · Sin perfiles'
+        if tooltip!=self._tray_tooltip:self.tray.setToolTip(tooltip[:127]);self._tray_tooltip=tooltip
+        pal=self.palette();key=(state,pilot_color(state,pal).name())
+        if key!=self._tray_icon_key:self.tray.setIcon(status_icon(state,pal));self._tray_icon_key=key
+        self.tray_pilot.set_state(state,phase);self.tray_profile.setText(name);self.tray_phase.setText(phase)
+        self.tray_progress.setValue(round(data['frac']*1000));self.tray_progress.setFormat(f'{data["frac"]*100:.1f} % verificado' if data['known'] else 'Sin datos')
+        self.tray_detail.setText(data['progress']);self.tray_speed.setText(data['speed']);self.tray_eta.setText(data['eta'])
+        active_count=sum(profile_status(self.snapshots.get(x.id,{}),not x.automatic)=='active' for x in self.profiles)
+        errors_count=sum(profile_status(self.snapshots.get(x.id,{}),not x.automatic)=='error' for x in self.profiles)
+        extra=f'{len(self.profiles)} perfiles · {active_count} activos · {errors_count} con avisos. Acciones sobre el perfil mostrado.' if len(self.profiles)>1 else ''
+        if d.get('conflicts') or d.get('errors') or d.get('states',{}).get('Error',0):extra=('Hay avisos o conflictos en este respaldo. '+extra).strip()
+        if d.get('remote_active'):extra=('Equipo remoto: '+str(d.get('host','—'))+' · Pausa solo local. '+extra).strip()
+        self.tray_extra.setText(extra);self.tray_extra.setVisible(bool(extra))
+        if p:
+            w=self.workers.get(p.id);paused=not p.automatic or bool(w and (w.paused.is_set() or w.stop.is_set()))
+            self.tray_pause.setText('Reanudar perfil mostrado' if paused else 'Pausar perfil mostrado')
+        for a in (self.tray_dest,self.tray_errors):a.setEnabled(bool(p))
+        for a in (self.tray_pause,self.tray_audit):a.setEnabled(bool(p and self.workers.get(p.id) and not self.update_draining))
+        self.tray_source.setEnabled(bool(p and d.get('source')))
+    def tray_command(self,fn,show=False):
+        # Resolve the profile displayed when the menu opened, not whichever
+        # profile becomes most active while the user is moving the pointer.
+        p=next((p for p in self.profiles if p.id==getattr(self,'_tray_display_id',None)),None)
+        if not p:return
+        for i in range(self.list.count()):
+            if self.list.item(i).data(Qt.ItemDataRole.UserRole)==p.id:self.list.setCurrentRow(i);break
+        if show:self.show_window()
+        fn()
+    def open_source(self):
+        path=self.snapshots.get(self.current_id,{}).get('source')
+        if not path:return
+        self.open_path(path)
+    def open_path(self,path):
+        try:
+            if io.WINDOWS:os.startfile(str(path))
+            else:
+                import subprocess;subprocess.Popen(['xdg-open',str(path)])
+        except OSError as e:QMessageBox.warning(self,APP,str(e))
+
+    def schedule_layout(self,*_):self.layout_timer.start(350)
+    def save_layout(self):
+        for name,obj in self.layout_objects.items():self.layout_settings.setValue(name,obj.saveState())
+        self.layout_settings.setValue('geometry',self.saveGeometry());self.layout_settings.sync()
+    def refresh_theme(self):apply_theme(QApplication.instance(),self.theme.currentText())
+    def change_theme(self,theme):
+        atomic_json(DATA/'theme.json',{'theme':theme});apply_theme(QApplication.instance(),theme)
+    def update_settings(self):
+        if self.update_draining:return
+        try: d=updater.settings()
+        except (OSError,ValueError): d={'repo':'','enabled':False}
+        repo,ok=QInputDialog.getText(self,'Actualizaciones GitHub','Repositorio público (propietario/repositorio). Vacío = desactivar:',text=d['repo'])
+        if not ok:return
+        try: updater.configure(repo.strip(),bool(repo.strip()));self.check_update()
+        except (OSError,ValueError) as ex:QMessageBox.warning(self,APP,str(ex))
+    def check_update(self):
+        if self.update_busy or self.pending_update or self.closing:return
+        try: d=updater.settings()
+        except (OSError,ValueError) as ex:self.update_note.setText(str(ex));return
+        if not d['enabled']:return
+        if not updater.installed():self.update_note.setText('Instala en App para actualizar automáticamente');return
+        self.update_busy=True;self.update_note.setText('Buscando actualización…')
+        def run():
+            try:
+                r=updater.latest(d['repo']); self.bridge.release.emit((r,updater.download(r),d['repo']) if r else None,None)
+            except Exception as ex:self.bridge.release.emit(None,str(ex))
+        threading.Thread(target=run,daemon=True).start()
+    def update_result(self,result,error):
+        self.update_busy=False
+        if error:self.update_note.setText('Actualización: '+error);return
+        if not result:self.update_note.setText('v'+__version__+' · Al día');return
+        try:
+            configured=updater.settings()
+            if not configured['enabled'] or configured['repo']!=result[2]:
+                self.update_note.setText('Repositorio de actualización cambiado');return
+        except (OSError,ValueError):return
+        self.pending_update=result;self.update_note.setText('Actualización '+result[0]['tag']+' · esperando fin del archivo')
+        self.update_draining=True
+        for w in self.workers.values():w.engine.finish_file.set()
+        self.drain_timer.start(500)
+    def drain_update(self):
+        if any(w.thread.is_alive() for w in self.workers.values()):return
+        self.drain_timer.stop()
+        try: updater.launch_update(self.pending_update[1])
+        except Exception as ex:
+            self.update_note.setText(str(ex));self.pending_update=None;self.update_draining=False;self.setEnabled(True)
+            self.workers={p.id:Worker(p,self.bridge) for p in self.profiles};return
+        self.closing=True;self.tray.hide();QApplication.instance().quit()
     def persist(self):
         try:save_settings(self.profiles)
         except OSError as e:QMessageBox.critical(self,APP,f'No se guardó la configuración: {e}')
@@ -164,18 +473,20 @@ class MainWindow(QMainWindow):
         self.list.blockSignals(False);self.select(self.list.currentItem(),None)
     def selected(self):return next((p for p in self.profiles if p.id==self.current_id),None)
     def select(self,item,_=None):
-        self.current_id=item.data(Qt.ItemDataRole.UserRole) if item else None;self.last_table=0;self.render(force=True)
+        self.current_id=item.data(Qt.ItemDataRole.UserRole) if item else None;self.last_table=0;self.speed_graph.reset();self.render(force=True)
     def unique(self,p,ignore=None):
         for old in self.profiles:
             if old.id!=ignore and str(old.destination).casefold()==str(p.destination).casefold():raise ValueError('Ya existe un perfil local con ese destino.')
         return p
     def add(self):
+        if self.update_draining:return
         d=ProfileDialog(self)
         if d.exec():
             try:p=self.unique(d.profile)
             except ValueError as e:QMessageBox.warning(self,APP,str(e));return
             self.profiles.append(p);self.persist();self.workers[p.id]=Worker(p,self.bridge);self.populate(p.id)
     def attach_backup(self):
+        if self.update_draining:return
         folder=QFileDialog.getExistingDirectory(self,'Abrir carpeta de respaldo existente','Z:\\')
         if not folder:return
         try:p=self.unique(Profile.from_backup(folder))
@@ -189,6 +500,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self,APP,'El motor está cerrando una operación de disco/red. Repite esta acción cuando se haya detenido.');return False
         self.workers.pop(p.id,None);return True
     def edit(self):
+        if self.update_draining:return
         p=self.selected()
         if not p:return
         d=ProfileDialog(self,p)
@@ -198,12 +510,14 @@ class MainWindow(QMainWindow):
         if not self.stop_worker(p):return
         self.profiles[self.profiles.index(p)]=new;self.snapshots.pop(p.id,None);self.persist();self.workers[new.id]=Worker(new,self.bridge);self.populate(new.id)
     def remove(self):
+        if self.update_draining:return
         p=self.selected()
         if not p:return
         if QMessageBox.question(self,APP,'¿Quitar este perfil de este ordenador? No se eliminará ningún archivo de la NAS ni del origen.')!=QMessageBox.StandardButton.Yes:return
         if not self.stop_worker(p):return
         self.profiles.remove(p);self.snapshots.pop(p.id,None);self.persist();self.populate()
     def import_profile(self):
+        if self.update_draining:return
         f,_=QFileDialog.getOpenFileName(self,'Importar perfil','','Perfiles JSON (*.json)')
         if not f:return
         try:
@@ -216,9 +530,10 @@ class MainWindow(QMainWindow):
         if not p:return
         f,_=QFileDialog.getSaveFileName(self,'Exportar perfil',p.folder_name+'.json','Perfiles JSON (*.json)')
         if f:
-            try:atomic_json(Path(f),asdict(p))
+            try:atomic_json(Path(f),p.to_dict())
             except OSError as e:QMessageBox.warning(self,APP,str(e))
     def toggle_pause(self):
+        if self.update_draining:return
         p=self.selected();w=self.workers.get(p.id) if p else None
         if not w:return
         if w.stop.is_set():
@@ -228,6 +543,7 @@ class MainWindow(QMainWindow):
             paused=not w.paused.is_set();w.paused.set() if paused else w.paused.clear()
         self.profiles[self.profiles.index(p)]=replace(p,automatic=not paused);self.persist();self.render(force=True)
     def request_audit(self):
+        if self.update_draining:return
         p=self.selected();w=self.workers.get(p.id) if p else None
         if not w:return
         if QMessageBox.question(self,APP,'Verificar todo volverá a leer el material original y las copias de la NAS. Puede tardar bastante. ¿Continuar?')==QMessageBox.StandardButton.Yes:w.audit.set();self.message.setText('Verificación completa solicitada. Se ejecutará cuando el disco y la NAS estén disponibles y el perfil no esté pausado.')
@@ -238,32 +554,52 @@ class MainWindow(QMainWindow):
     def open_folder(self):
         p=self.selected()
         if not p:return
-        try:
-            if io.WINDOWS:os.startfile(str(p.destination))
-            else:
-                import subprocess;subprocess.Popen(['xdg-open',str(p.destination)])
-        except OSError as e:QMessageBox.warning(self,APP,str(e))
+        self.open_path(p.destination)
     def receive(self,pid,d):
         if pid not in self.workers:return
         self.snapshots[pid]=d
-        done=d.get('phase')=='Al día' and not d.get('stale') and not d.get('shared') and d.get('files',0)>0
-        before=self.last_done.get(pid)
-        if done and before is False:self.tray.showMessage(APP,f"{d.get('project')}: {d.get('complete')} archivos respaldados.",QSystemTrayIcon.MessageIcon.Information,3500)
-        self.last_done[pid]=done
+        p=next((p for p in self.profiles if p.id==pid),None)
+        if p and self.completion_notifications.observe(profile_key(p),d):
+            self.tray.showMessage(APP,f"{p.name}: {d.get('complete')} archivos respaldados.",QSystemTrayIcon.MessageIcon.Information,3500)
     def render(self,force=False):
         p=self.selected();d=self.snapshots.get(self.current_id,{})
         for b in (self.pause,self.audit,self.open_dest):b.setEnabled(p is not None)
-        self.title.setText(p.name if p else 'Tus respaldos');self.phase.setText(d.get('phase','Esperando detección…' if p else 'Crea un perfil para empezar'));self.message.setText(d.get('message','Selecciona un disco, una carpeta y el destino NAS.'))
-        self.paths.setText(f"Origen en este equipo: {d.get('source') or 'Disco no detectado'}\nDestino: {p.destination if p else '—'}")
+        self.title.setText(p.name if p else 'Tus respaldos');self.message.setText(d.get('message','Selecciona un disco, una carpeta y el destino NAS.'))
+        self.paths.setText(f"<b>Origen en este equipo:</b> {escape(str(d.get('source') or 'Disco no detectado'))}<br><b>Destino:</b> {escape(str(p.destination if p else '—'))}")
         w=self.workers.get(p.id) if p else None;self.pause.setText('Reanudar' if w and (w.paused.is_set() or w.stop.is_set()) else 'Pausar')
+        phase=d.get('phase','Conectando' if p else 'Crea un perfil para empezar')
+        active=bool(p and not d.get('stale') and (phase.startswith(('Conectando','Esperando NAS','Esperando bloqueo','Escaneando','Preparado','Actividad remota','Leyendo','Verificando','Comprobando','Copiando','Guardando','Publicando','Registrando','Abriendo','Reparando','Pendientes / esperando'))))
+        # NAS waits can legitimately be marked stale; distinguish the local
+        # retry operation from any old remote transfer.
+        if p and phase.startswith(('Esperando NAS','Esperando bloqueo')):active=True
+        now=time.monotonic();animation_key=(self.current_id,phase,active)
+        if animation_key!=self._phase_animation_key:
+            self._phase_animation_key=animation_key;self._phase_animation_start=now
+            self.phase.setToolTip(phase)
+        self.phase.setText(animated_phase(phase,active,now-self._phase_animation_start));self.activity.setVisible(active)
         total=d.get('bytes',0);verified=d.get('verified',0);files=d.get('files',0);complete=d.get('complete',0);current=d.get('current') or {};speed=current.get('speed',0);n=current.get('bytes',0);ct=current.get('total',0)
-        self.metrics['bytes'].setText(f'{size(verified)} / {size(total)}' if d else '—');self.metrics['files'].setText(f'{complete:,} / {files:,}' if d else '—');self.metrics['speed'].setText(size(speed)+'/s' if speed and not d.get('stale') else '—');self.metrics['eta'].setText(duration((ct-n)/speed) if speed and not d.get('stale') else '—')
+        copying=current.get('phase')=='Copiando' and not d.get('stale');writing=(copying or current.get('phase')=='Reparando bloques' and not d.get('stale'))
+        self.metrics['bytes'].setText(f'{size(verified)} / {size(total)}' if d else '—');self.metrics['files'].setText(f'{complete:,} / {files:,}' if d else '—');self.metrics['speed'].setText(size(speed)+'/s' if speed and writing else '—');self.metrics['eta'].setText(duration((ct-n)/speed) if speed and not d.get('stale') else '—')
+        self.metrics['global_eta'].setText(duration(max(0,total-verified-n)/speed) if speed and copying else '—');self.metrics['global_eta'].setToolTip('Estimación de escritura, no incluye la relectura y verificación SHA-256 ni la espera por nuevos volcados.')
+        online=d.get('nas_online')
+        nas_state,nas_text=nas_status(d or {'phase':phase});self.metrics['nas'].setText(nas_text);self.nas_pilot.set_state(nas_state,nas_text);self.metrics['nas'].setToolTip(nas_text)
+        self.speed_graph.sample(speed if writing else 0)
+        if p and p.hardware_id: self.paths.setToolTip('Identidad del volumen: '+p.volume_id+' · identidad física registrada')
+        elif p: self.paths.setToolTip('Identidad del volumen: '+p.volume_id+' · sin número de serie físico registrado')
         frac=verified/total if total else (1 if files and files==complete else 0);self.global_bar.setValue(int(min(1,frac)*1000));self.global_bar.setFormat(f'{frac*100:.1f} % · verificado' if d else 'Sin datos')
-        self.current.setText((f"{current.get('phase','')} · {current.get('file','')} · {size(n)} / {size(ct)}"+(' (último estado registrado)' if d.get('stale') else '')) if current else 'Sin transferencia activa registrada');self.file_bar.setValue(int(min(1,n/ct)*1000) if ct else 0);self.file_bar.setFormat(f'{100*n/ct:.1f} %' if ct else '—')
+        stage=current.get('phase','')
+        notes={'Abriendo origen':'Comprobando el disco y que el archivo no esté en uso.', 'Leyendo origen':'Calculando SHA-256 del original para comparar con una copia existente.', 'Comprobando parcial':'Comparando por red el tramo sin checkpoint o que necesita recuperarse.', 'Comprobando checkpoints':'Leyendo y calculando hashes del origen local para aprovechar los tramos registrados en NAS.', 'Comprobando último checkpoint NAS':'Leyendo únicamente el último tramo registrado de la NAS antes de continuar.', 'Reparando bloques':'Reescribiendo únicamente los tramos dañados del temporal. Después se verificará otra vez el archivo completo.', 'Copiando':'Escribiendo el archivo temporal en la NAS.', 'Guardando temporal':'Vaciando los datos pendientes al almacenamiento de red.', 'Verificando temporal NAS':'El temporal ya está escrito en la NAS; todavía no se muestra en su ruta final.', 'Verificando copia existente':'Comparando una copia que ya existe en la NAS.', 'Verificando NAS':'Releyendo los datos de la NAS antes de validar.', 'Publicando copia':'Colocando la copia verificada en su ruta definitiva.', 'Registrando verificación':'Guardando el manifiesto SHA-256 en la NAS.'}
+        if current and not d.get('stale'):
+            self.current.setText(f"<b>{escape(stage)}</b><br>{escape(str(current.get('file','')))}<br><b>{size(n)} / {size(ct)}</b>"+(f' · {size(speed)}/s' if speed and not writing else '')+(('<br>'+escape(notes[stage])) if stage in notes else ''));self.file_bar.setValue(int(min(1,n/ct)*1000) if ct else 0);self.file_bar.setFormat(f'{100*n/ct:.1f} % · fase actual' if ct else '—')
+        else:
+            self.current.setText('<b>Último archivo registrado:</b> '+escape(str(current.get('file','')))+' (sin actividad confirmada)' if current else 'Sin transferencia activa');self.file_bar.setValue(0);self.file_bar.setFormat('—')
+        self.render_tray()
         self.states.setText('  ·  '.join(f'{k}: {v}' for k,v in sorted(d.get('states',{}).items())));self.footer.setText(f"{'NAS · actividad reciente de otro equipo' if d.get('remote_active') else 'NAS · último estado registrado' if d.get('shared') and d.get('nas_online') else 'Sin actualización actual' if d.get('stale') else 'Estado local'} · Equipo: {d.get('host','—')} · Último escaneo: {dt(d.get('scan_time'))} · Actualizado: {dt(d.get('time'))} · Conflictos: {d.get('conflicts',0)}")
-        if force or time.monotonic()-self.last_table>2.5:
-            self.last_table=time.monotonic();fill(self.groups,[(g['path'],size(g['verified']),size(g['bytes']),f"{g['done']}/{g['files']}",f"{100*g['verified']/g['bytes']:.1f}%" if g['bytes'] else '—') for g in d.get('groups',[])])
-            self.render_files();self.render_history();err=d.get('errors',[])+[f"{r['rel']}: {r['detail']}" for r in d.get('rows',[]) if r.get('state') in ('Error','Conflicto respaldado')];self.errors.setPlainText('\n'.join(err) or 'Sin avisos en el último escaneo.')
+        if force or time.monotonic()-self.last_table>1:
+            self.last_table=time.monotonic();fill(self.groups,[(g['path'],size(g['verified']),size(g['bytes']),f"{g['done']}/{g['files']}",(100*g['verified']/g['bytes'],) if g['bytes'] else '—') for g in d.get('groups',[])])
+            if self.tabs.currentIndex()==1:self.render_files()
+            elif self.tabs.currentIndex()==2:self.render_history()
+            elif self.tabs.currentIndex()==3:self.render_errors()
     def render_files(self,*_):
         d=self.snapshots.get(self.current_id,{}) ; rows=d.get('rows',[]);q=self.search.text().casefold();f=self.filter.currentText()
         def match(r):
@@ -276,34 +612,119 @@ class MainWindow(QMainWindow):
         selected.sort(key=lambda r:r.get('rel','').casefold())
         fill(self.history,[(r.get('rel',''),size((r.get('source') or [0])[0]),dt(r.get('verified_at')),r.get('computer','—'),r.get('target','')+'  |  '+r.get('sha256','')) for r in selected[:1000]])
         self.history_note.setText(f'{min(1000,len(selected))} de {len(selected)} coincidencias · {len(rows)} rutas con registro de verificación. Incluye las que ya no están en el origen. Los registros reflejan la última verificación, no una auditoría instantánea.')
+    def render_errors(self):
+        d=self.snapshots.get(self.current_id,{})
+        err=d.get('errors',[])+[f"{r['rel']}: {r['detail']}" for r in d.get('rows',[]) if r.get('state') in ('Error','Conflicto respaldado')]
+        content='\n'.join(err) or 'Sin avisos en el último escaneo.'
+        if self.errors.toPlainText()!=content:self.errors.setPlainText(content)
     def refresh_tab(self,idx):
-        if idx==4:
+        if idx==1:self.render_files()
+        elif idx==2:self.render_history()
+        elif idx==3:self.render_errors()
+        elif idx==4:
             try:self.logview.setPlainText((DATA/'backup.log').read_text(encoding='utf-8',errors='replace')[-100000:])
             except OSError:self.logview.setPlainText('No hay registro todavía.')
     def show_window(self):self.showNormal();self.raise_();self.activateWindow()
     def closeEvent(self,event:QCloseEvent):
+        self.save_layout()
         if self.closing:event.accept()
         elif not self.tray.isVisible():
             self.quit(); event.accept() if self.closing else event.ignore()
         else:self.hide();event.ignore()
     def quit(self):
-        if self.closing:return
+        if self.closing or self.update_draining:return
         if any(w.thread.is_alive() and not w.paused.is_set() for w in self.workers.values()):
             if QMessageBox.question(self,APP,'¿Salir? Los respaldos se detendrán y se reanudarán la próxima vez que abras la aplicación.')!=QMessageBox.StandardButton.Yes:return
-        self.closing=True
+        self.save_layout();self.closing=True
         for w in self.workers.values():w.stop.set()
         self.tray.hide();QApplication.instance().quit()
+
+class SpeedGraph(QWidget):
+    def __init__(self):
+        super().__init__();self.values=[];self.last=0;self.setMinimumSize(180,100)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
+    def sizeHint(self):return QSize(340,132)
+    def reset(self):self.values=[];self.last=0;self.update()
+    def sample(self,speed):
+        now=time.monotonic()
+        if now-self.last<1:return
+        self.last=now;self.values=[(t,v) for t,v in self.values if now-t<=60]+[(now,max(0,speed)/1e6)];self.update()
+    def paintEvent(self,event):
+        import math
+        q=QPainter(self);q.setRenderHint(QPainter.RenderHint.Antialiasing);pal=self.palette();q.fillRect(self.rect(),pal.color(QPalette.ColorRole.Base))
+        fg=pal.color(QPalette.ColorRole.Text);grid=pal.color(QPalette.ColorRole.Mid);accent=pal.color(QPalette.ColorRole.Highlight)
+        q.setPen(fg);q.drawText(7,15,'Velocidad (MB/s)')
+        if self.values:q.drawText(self.rect().adjusted(0,0,-8,0),Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignRight,f'{self.values[-1][1]:.1f}'.replace('.',','))
+        peak=max((v for _,v in self.values),default=0);raw=max(1,peak)/3;power=10**math.floor(math.log10(raw));step=next(x*power for x in (1,2,2.5,5,10) if x*power>=raw);m=step*3
+        fmt=lambda v:f'{v:g}'.replace('.',',')
+        left=max(34,q.fontMetrics().horizontalAdvance(fmt(m))+9);right=self.width()-10;top=25;bottom=self.height()-22
+        if right-left<20 or bottom-top<20:q.end();return
+        for i in range(4):
+            y=round(bottom-i*(bottom-top)/3);q.setPen(grid);q.drawLine(left,y,right,y);q.setPen(fg);q.drawText(2,y+4,fmt(i*step))
+        for i in range(4):
+            x=round(left+i*(right-left)/3);q.setPen(grid);q.drawLine(x,top,x,bottom);q.setPen(fg);label=['−60','−40','−20','0 s'][i];q.drawText(max(1,min(self.width()-q.fontMetrics().horizontalAdvance(label)-1,x-q.fontMetrics().horizontalAdvance(label)//2)),bottom+15,label)
+        q.setPen(QPen(accent,2));now=self.last
+        points=[(round(right-(now-t)*(right-left)/60),round(bottom-v/m*(bottom-top))) for t,v in self.values]
+        for i in range(1,len(points)):q.drawLine(*points[i-1],*points[i])
+        if points:q.drawPoint(*points[-1])
+        q.end()
+
+def load_theme():
+    try:return json.loads((DATA/'theme.json').read_text(encoding='utf-8')).get('theme','Automático')
+    except (OSError,ValueError):return 'Automático'
+
+def windows_accent():
+    if io.WINDOWS:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\DWM') as key:
+                value=int(winreg.QueryValueEx(key,'AccentColor')[0])
+            # DWM registry stores AABBGGRR, unlike QColor's RGB.
+            return QColor(value&255,(value>>8)&255,(value>>16)&255)
+        except (OSError,ValueError,TypeError):pass
+    return QColor('#0078d4')
+
+def contrast_text(color):
+    def linear(x):
+        x=x/255;return x/12.92 if x<=.04045 else ((x+.055)/1.055)**2.4
+    lum=sum(a*linear(b) for a,b in zip((.2126,.7152,.0722),(color.red(),color.green(),color.blue())))
+    return QColor('#000000' if (lum+.05)/.05>=1.05/(lum+.05) else '#ffffff')
+
+def apply_theme(app,theme):
+    dark=theme=='Oscuro'
+    if theme=='Automático':
+        try:dark=app.styleHints().colorScheme()==Qt.ColorScheme.Dark
+        except AttributeError:dark=False
+    accent=windows_accent();signature=(dark,accent.name())
+    if getattr(app,'_backup_theme',None)==signature:return
+    app._backup_theme=signature
+    if app.style().objectName().casefold()!='fusion':app.setStyle('Fusion')
+    if app.styleSheet():app.setStyleSheet('')
+    bg,surface,alt,fg,muted,edge,button=('#303030','#232323','#292929','#ededed','#a0a0a0','#555555','#3c3c3c') if dark else ('#eeeeee','#ffffff','#f5f5f5','#202020','#686868','#aaaaaa','#e6e6e6')
+    pal=QPalette();roles=QPalette.ColorRole
+    for role,color in [(roles.Window,bg),(roles.Base,surface),(roles.AlternateBase,alt),(roles.WindowText,fg),(roles.Text,fg),(roles.Button,button),(roles.ButtonText,fg),(roles.Highlight,accent),(roles.HighlightedText,contrast_text(accent)),(roles.PlaceholderText,muted),(roles.Mid,edge),(roles.Dark,'#202020' if dark else '#888888'),(roles.Light,'#555555' if dark else '#ffffff'),(roles.ToolTipBase,surface),(roles.ToolTipText,fg)]:pal.setColor(role,QColor(color))
+    if hasattr(roles,'Accent'):pal.setColor(roles.Accent,accent)
+    for role in (roles.WindowText,roles.Text,roles.ButtonText):pal.setColor(QPalette.ColorGroup.Disabled,role,QColor(muted))
+    app.setPalette(pal)
+    # A fresh palette on existing widgets removes any retained explicit colour
+    # roles. Fonts carry the hierarchy, not per-widget style sheets.
+    for widget in app.allWidgets():
+        widget.setPalette(QPalette());widget.update()
+    for widget in app.topLevelWidgets():widget.update()
 
 def main():
     DATA.mkdir(parents=True,exist_ok=True)
     log=RotatingFileHandler(DATA/'backup.log',maxBytes=2_000_000,backupCount=3,encoding='utf-8');logging.basicConfig(level=logging.INFO,handlers=[log],format='%(asctime)s %(levelname)s %(message)s')
-    app=QApplication(sys.argv);app.setApplicationName(APP);app.setWindowIcon(icon());app.setQuitOnLastWindowClosed(False)
+    app=QApplication(sys.argv);app.setApplicationName(APP);app.setApplicationVersion(__version__);app.setWindowIcon(icon());app.setQuitOnLastWindowClosed(False)
     lock=QLockFile(str(DATA/'app.lock'));lock.setStaleLockTime(0)
     if not lock.tryLock(0):QMessageBox.information(None,APP,'La aplicación ya está abierta. Búscala en la bandeja del sistema.');return 0
     try:profiles,_=load_settings()
     except (OSError,ValueError,TypeError) as e:QMessageBox.critical(None,APP,f'No se pudo leer la configuración. No se modificarán los perfiles.\n{e}');return 1
-    app.setStyle('Fusion');app.setStyleSheet('QPushButton {padding: 7px 12px;} QLineEdit,QComboBox,QSpinBox {padding: 6px;} QGroupBox {font-weight:600;margin-top:8px;padding:8px;} QGroupBox::title {subcontrol-origin:margin;left:8px;} QProgressBar {min-height:20px;text-align:center;border:1px solid palette(mid);border-radius:5px;} QProgressBar::chunk {background:#28887f;border-radius:4px;} QListWidget::item {padding:10px;}')
+    apply_theme(app,load_theme())
+    try: app.styleHints().colorSchemeChanged.connect(lambda _:apply_theme(app,'Automático') if load_theme()=='Automático' else None)
+    except AttributeError: pass
     window=MainWindow(profiles,'--tray' in sys.argv);code=app.exec();
+    window.save_layout()
     for w in window.workers.values():w.stop.set()
     for w in window.workers.values():w.thread.join(timeout=0.5)
     lock.unlock();return code

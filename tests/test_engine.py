@@ -81,7 +81,7 @@ def test_existing_destination_never_replaced(project):
 def test_project_exclusive_lock(project):
     src,_,p=project;put(src,'clip',b'hello');e=new(p);e.cycle();seen=[];other=new(p,seen.append)
     with io.project_lock(e.store.meta/'lock'):
-        other.cycle();assert seen[-1]['phase']=='Otro ordenador activo';assert not (p.destination/'clip').exists()
+        other.cycle();assert seen[-1]['phase']=='Esperando bloqueo de la NAS';assert not seen[-1]['remote_active'];assert not (p.destination/'clip').exists()
     ready(other);assert (p.destination/'clip').exists()
 
 def test_wrong_source_marker(project):
@@ -121,7 +121,10 @@ def test_monitor_sees_active_other_computer_without_disk(project,monkeypatch):
     snapshot.update(phase='Copiando',host='PC-RODAJE',time=time.time(),current={'file':'next.mov','bytes':100,'total':200,'speed':20})
     eng.atomic_json(writer.store.snapshot,snapshot)
     monkeypatch.setattr(Profile,'resolve',lambda self:None)
-    events=[];new(p,events.append).cycle();d=events[-1]
+    events=[]
+    with io.project_lock(writer.store.meta/'lock'):
+        new(p,events.append).cycle()
+    d=events[-1]
     assert d['remote_active'] and not d['stale'] and d['host']=='PC-RODAJE'
     assert d['complete']==1 and d['current']['bytes']==100 and len(d['backups'])==1
     snapshot['time']=time.time()-eng.STATUS_TTL-10;eng.atomic_json(writer.store.snapshot,snapshot)
@@ -148,3 +151,218 @@ def test_interruption_publishes_not_active(project):
         orig(entry,phase,n,start,initial)
         if phase=='Copiando':e.stop.set()
     e.progress=stop;e.cycle();s=read_json(e.store.snapshot);assert s['phase']=='Interrumpido' and not s['current']
+
+
+def test_verification_precedes_publication(project):
+    src,_,p=project; data=os.urandom(8192); put(src,'video.mov',data)
+    observed=[]; e=new(p,observed.append); final=p.destination/'video.mov'
+    part=e.store.parts/(eng.key('video.mov')+'.part'); original=e.progress
+    def trace(entry,phase,n,start,initial=0):
+        if phase=='Verificando temporal NAS':
+            assert part.stat().st_size==len(data)
+            assert not final.exists() and e.store.get(entry.rel) is None
+        original(entry,phase,n,start,initial)
+    e.progress=trace; ready(e)
+    phases=[d['phase'] for d in observed]
+    assert phases.index('Copiando')<phases.index('Verificando temporal NAS')<phases.index('Publicando copia')<phases.index('Registrando verificación')
+    assert final.read_bytes()==data and not part.exists()
+    assert e.store.get('video.mov')['sha256']==hashlib.sha256(data).hexdigest()
+
+
+def test_resume_complete_partial_after_interrupted_verification(project):
+    src,_,p=project; data=os.urandom(8192);put(src,'video.mov',data); e=new(p)
+    original=e.progress
+    def trace(entry,phase,n,start,initial=0):
+        original(entry,phase,n,start,initial)
+        if phase=='Verificando temporal NAS' and n>=1024:e.stop.set()
+    e.progress=trace;ready(e)
+    part=e.store.parts/(eng.key('video.mov')+'.part')
+    assert part.read_bytes()==data and not (p.destination/'video.mov').exists()
+    events=[];e2=new(p,events.append);ready(e2)
+    assert any(d['phase']=='Comprobando checkpoints' for d in events)
+    assert any(d['phase']=='Verificando temporal NAS' for d in events)
+    assert not any(d['phase']=='Copiando' for d in events)
+    assert (p.destination/'video.mov').read_bytes()==data
+
+
+def test_existing_file_verification_distinct_from_partial(project):
+    src,_,p=project; put(src,'clip.mov',b'abc');put(p.destination,'clip.mov',b'abc')
+    events=[];ready(new(p,events.append));phases=[d['phase'] for d in events]
+    assert 'Verificando copia existente' in phases and 'Leyendo origen' in phases
+    assert 'Verificando temporal NAS' not in phases and 'Copiando' not in phases
+
+
+def test_recent_snapshot_without_lock_is_historical(project,monkeypatch):
+    src,_,p=project;put(src,'clip',b'abc');writer=new(p);ready(writer)
+    s=read_json(writer.store.snapshot);s.update(host='PC-RODAJE',phase='Verificando temporal NAS',time=time.time())
+    eng.atomic_json(writer.store.snapshot,s);monkeypatch.setattr(Profile,'resolve',lambda self:None)
+    events=[];new(p,events.append).cycle()
+    assert not events[-1]['remote_active'] and events[-1]['stale']
+
+
+def test_own_previous_session_is_not_remote(project):
+    src,_,p=project;put(src,'clip',b'abc');writer=eng.Engine(p,lambda _:None,client_id='same-installation');ready(writer)
+    s=read_json(writer.store.snapshot);s.update(host='old-host-name',phase='Copiando',time=time.time());eng.atomic_json(writer.store.snapshot,s)
+    events=[];e=eng.Engine(p,events.append,client_id='same-installation')
+    with io.project_lock(writer.store.meta/'lock'):e.cycle()
+    assert not events[-1]['remote_active'] and events[-1]['lock_busy']
+    assert 'este equipo' in events[-1]['message']
+
+
+def test_separate_clients_with_identical_host_name(project,monkeypatch):
+    src,_,p=project;put(src,'clip',b'abc');writer=eng.Engine(p,lambda _:None,client_id='writer-id');ready(writer)
+    s=read_json(writer.store.snapshot);s.update(phase='Verificando temporal NAS',time=time.time());eng.atomic_json(writer.store.snapshot,s)
+    monkeypatch.setattr(Profile,'resolve',lambda self:None)
+    events=[];e=eng.Engine(p,events.append,client_id='reader-id')
+    with io.project_lock(writer.store.meta/'lock'):e.cycle()
+    assert events[-1]['remote_active']
+
+
+def test_busy_non_lock_file_is_not_remote_writer(project,monkeypatch):
+    src,_,p=project;put(src,'clip',b'abc');events=[];e=new(p,events.append)
+    def occupied():raise io.BusyFile('metadato ocupado')
+    monkeypatch.setattr(e.store,'prepare',occupied);e.cycle()
+    assert events[-1]['phase']=='Esperando / error' and not events[-1]['remote_active']
+
+# Checkpoint tests instrument the actual partial data IO (not network timing).
+from contextlib import contextmanager
+from rodaje_backup.checkpoints import HEADER, HASH_SIZE, Journal
+
+
+def interrupt_copy(p,at):
+    e=new(p); original=e.progress
+    def stop_after(entry,phase,n,start,initial=0):
+        original(entry,phase,n,start,initial)
+        if phase=='Copiando' and n>=at:e.stop.set()
+    e.progress=stop_after;ready(e)
+    return e
+
+
+def interrupt_verify(p):
+    e=new(p); original=e.progress
+    def stop_after(entry,phase,n,start,initial=0):
+        original(entry,phase,n,start,initial)
+        if phase=='Verificando temporal NAS':e.stop.set()
+    e.progress=stop_after;ready(e)
+    return e
+
+
+def track_partial_io(monkeypatch):
+    counters={'prefix_read':0,'write':0,'verify_read':0}
+    orig_writer=io.partial_writer;orig_reader=io.stable_reader
+    class Count:
+        def __init__(self,f,metric):self.f=f;self.metric=metric
+        def __getattr__(self,name):return getattr(self.f,name)
+        def read(self,n=-1):
+            b=self.f.read(n);counters[self.metric]+=len(b);return b
+        def write(self,b):
+            n=self.f.write(b);counters['write']+=n;return n
+    @contextmanager
+    def writer(path):
+        with orig_writer(path) as f:yield Count(f,'prefix_read') if path.suffix=='.part' else f
+    @contextmanager
+    def reader(path):
+        with orig_reader(path) as f:yield Count(f,'verify_read') if path.suffix=='.part' else f
+    monkeypatch.setattr(io,'partial_writer',writer);monkeypatch.setattr(io,'stable_reader',reader)
+    return counters
+
+
+def test_checkpoint_resume_reduces_remote_reads(project,monkeypatch):
+    src,_,p=project;data=os.urandom(10*eng.FLUSH+123);put(src,'clip.mov',data)
+    offset=6*eng.FLUSH+eng.BLOCK;e=interrupt_copy(p,offset)
+    part=e.store.parts/(eng.key('clip.mov')+'.part');journal=part.with_suffix('.checkpoints')
+    assert part.stat().st_size==offset
+    assert journal.stat().st_size==HEADER.size+6*HASH_SIZE
+    counters=track_partial_io(monkeypatch);events=[];e2=new(replace(p,id='second'),events.append);ready(e2)
+    assert counters=={'prefix_read':eng.FLUSH+eng.BLOCK,'write':len(data)-offset,'verify_read':len(data)}
+    assert counters['prefix_read']<offset
+    assert (p.destination/'clip.mov').read_bytes()==data
+    assert e2.store.get('clip.mov')['sha256']==hashlib.sha256(data).hexdigest()
+    assert not part.exists() and not journal.exists()
+    assert any(d['phase']=='Comprobando checkpoints' for d in events)
+
+
+def test_checkpointed_corruption_repaired_selectively(project,monkeypatch):
+    src,_,p=project;data=os.urandom(6*eng.FLUSH+333);put(src,'clip.mov',data)
+    e=interrupt_verify(p);part=e.store.parts/(eng.key('clip.mov')+'.part')
+    assert part.read_bytes()==data
+    with part.open('r+b') as f:f.seek(100);f.write(bytes([data[100]^0xff]))
+    counters=track_partial_io(monkeypatch);events=[];e2=new(p,events.append);ready(e2)
+    assert counters=={'prefix_read':0,'write':eng.FLUSH,'verify_read':len(data)*2}
+    assert (p.destination/'clip.mov').read_bytes()==data
+    assert any(d['phase']=='Reparando bloques' for d in events)
+    assert e2.store.get('clip.mov')['sha256']==hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize('damage',['torn_tail','truncated_partial','bad_hash','bad_header','missing_journal'])
+def test_invalid_or_legacy_journal_is_recoverable(project,damage):
+    src,_,p=project;data=os.urandom(8*eng.FLUSH+33);put(src,'clip.mov',data)
+    e=interrupt_copy(p,5*eng.FLUSH+eng.BLOCK);part=e.store.parts/(eng.key('clip.mov')+'.part');journal=part.with_suffix('.checkpoints')
+    if damage=='torn_tail':
+        with journal.open('ab') as f:f.write(b'incomplete')
+    elif damage=='truncated_partial':
+        with part.open('r+b') as f:f.truncate(2*eng.FLUSH+15)
+    elif damage=='bad_hash':
+        with journal.open('r+b') as f:f.seek(HEADER.size);f.write(b'\x00'*HASH_SIZE)
+    elif damage=='bad_header':
+        with journal.open('r+b') as f:f.write(b'bad data')
+    elif damage=='missing_journal':journal.unlink()
+    ready(new(p));assert (p.destination/'clip.mov').read_bytes()==data
+    assert not part.exists() and not journal.exists()
+
+
+def test_checkpoint_source_changed_same_size_and_mtime(project):
+    src,_,p=project;data=os.urandom(7*eng.FLUSH);f=put(src,'clip.mov',data);st=f.stat()
+    e=interrupt_verify(p);newdata=bytes([data[0]^0xff])+data[1:]
+    f.write_bytes(newdata);os.utime(f,ns=(st.st_atime_ns,st.st_mtime_ns))
+    ready(new(p));assert (p.destination/'clip.mov').read_bytes()==newdata
+
+
+def test_checkpoint_write_interrupted_after_data_flush(project,monkeypatch):
+    src,_,p=project;data=os.urandom(7*eng.FLUSH);put(src,'clip.mov',data)
+    original=Journal.commit
+    def fault(self,index,sha,part):
+        if index==2:
+            part.flush();os.fsync(part.fileno());raise eng.Interrupted()
+        original(self,index,sha,part)
+    monkeypatch.setattr(Journal,'commit',fault);e=new(p);ready(e)
+    part=e.store.parts/(eng.key('clip.mov')+'.part')
+    assert part.stat().st_size==3*eng.FLUSH and not (p.destination/'clip.mov').exists()
+    monkeypatch.setattr(Journal,'commit',original);ready(new(p))
+    assert (p.destination/'clip.mov').read_bytes()==data
+
+
+def test_checkpoint_repair_interrupted_never_publishes(project):
+    src,_,p=project;data=os.urandom(6*eng.FLUSH);put(src,'clip.mov',data)
+    e=interrupt_verify(p);part=e.store.parts/(eng.key('clip.mov')+'.part')
+    with part.open('r+b') as f:f.seek(100);f.write(bytes([data[100]^0xff]));f.seek(eng.BLOCK+5);f.write(bytes([data[eng.BLOCK+5]^0xff]))
+    e2=new(p);original=e2.progress
+    def stop(entry,phase,n,start,initial=0):
+        original(entry,phase,n,start,initial)
+        if phase=='Reparando bloques' and n>=eng.BLOCK:e2.stop.set()
+    e2.progress=stop;ready(e2);assert part.exists() and not (p.destination/'clip.mov').exists()
+    ready(new(p));assert (p.destination/'clip.mov').read_bytes()==data
+
+
+def test_checkpoint_transfer_block_can_change(project):
+    src,_,p=project;data=os.urandom(6*eng.FLUSH+9);put(src,'clip.mov',data)
+    interrupt_copy(p,3*eng.FLUSH+eng.BLOCK)
+    e=new(p);e.block=257;ready(e)
+    assert (p.destination/'clip.mov').read_bytes()==data
+
+
+def test_checkpoint_final_verification_failure_never_publishes(project,monkeypatch):
+    src,_,p=project;data=os.urandom(4*eng.FLUSH);put(src,'clip.mov',data)
+    e=new(p);original=e._verify_partial
+    def failed(*args):
+        sha,bad=original(*args);return '0'*64,[0]
+    monkeypatch.setattr(e,'_verify_partial',failed);ready(e)
+    assert not (p.destination/'clip.mov').exists() and e.store.get('clip.mov') is None
+    ready(new(p));assert (p.destination/'clip.mov').read_bytes()==data
+
+
+def test_new_profile_setting_keeps_project_identity_and_legacy_default(project):
+    _,_,p=project;old=p.to_dict();assert 'transfer_block_mib' not in old
+    chosen=replace(p,transfer_block_mib=8)
+    assert chosen.identity==p.identity and chosen.to_dict()['transfer_block_mib']==8
+    assert new(chosen).block==8*1024*1024
