@@ -1,0 +1,170 @@
+"""Windows file sharing, volume discovery, and non-overwriting publication."""
+from __future__ import annotations
+import contextlib
+import os
+import stat
+from pathlib import Path
+
+WINDOWS = os.name == 'nt'
+if WINDOWS:
+    import ctypes as C
+    from ctypes import wintypes as W
+    import msvcrt
+    K = C.WinDLL('kernel32', use_last_error=True)
+    M = C.WinDLL('mpr', use_last_error=True)
+    K.CreateFileW.argtypes = [W.LPCWSTR,W.DWORD,W.DWORD,W.LPVOID,W.DWORD,W.DWORD,W.HANDLE]
+    K.CreateFileW.restype = W.HANDLE
+    K.CloseHandle.argtypes = [W.HANDLE]
+    K.CloseHandle.restype = W.BOOL
+    K.GetLogicalDrives.argtypes = []
+    K.GetLogicalDrives.restype = W.DWORD
+    K.GetDriveTypeW.argtypes = [W.LPCWSTR]
+    K.GetDriveTypeW.restype = W.UINT
+    K.GetVolumeInformationW.argtypes = [W.LPCWSTR,W.LPWSTR,W.DWORD,C.POINTER(W.DWORD),C.POINTER(W.DWORD),C.POINTER(W.DWORD),W.LPWSTR,W.DWORD]
+    K.GetVolumeInformationW.restype = W.BOOL
+    K.MoveFileExW.argtypes = [W.LPCWSTR,W.LPCWSTR,W.DWORD]
+    K.MoveFileExW.restype = W.BOOL
+    M.WNetGetConnectionW.argtypes = [W.LPCWSTR,W.LPWSTR,C.POINTER(W.DWORD)]
+    M.WNetGetConnectionW.restype = W.DWORD
+    INVALID = C.c_void_p(-1).value
+
+class BusyFile(OSError):
+    pass
+
+def long_path(path: Path | str) -> str:
+    p = os.path.abspath(os.fspath(path))
+    if WINDOWS and not p.startswith('\\\\?\\'):
+        return '\\\\?\\UNC\\' + p[2:] if p.startswith('\\\\') else '\\\\?\\' + p
+    return p
+
+@contextlib.contextmanager
+def win_open(path: Path, access: int, share: int, disposition: int, flags: int, mode: str):
+    h = K.CreateFileW(long_path(path), access, share, None, disposition, flags, None)
+    if h == INVALID:
+        e = C.get_last_error()
+        if e in (32,33):
+            raise BusyFile(f'Archivo ocupado: {path}')
+        raise C.WinError(e)
+    try:
+        fd = msvcrt.open_osfhandle(h, os.O_BINARY | (os.O_RDONLY if mode == 'rb' else os.O_RDWR))
+    except BaseException:
+        K.CloseHandle(h)
+        raise
+    try:
+        f = os.fdopen(fd, mode, buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
+    with f:
+        yield f
+
+@contextlib.contextmanager
+def stable_reader(path: Path):
+    """Deny concurrent writes/deletes for lifetime of the Windows handle."""
+    if WINDOWS:
+        # OPEN_REPARSE_POINT prevents following final component links.
+        with win_open(path, 0x80000000, 1, 3, 0x00200000 | 0x08000000, 'rb') as f:
+            if is_link(path):
+                raise OSError('Punto de reanálisis no permitido')
+            yield f
+    else:
+        import fcntl
+        fd = os.open(path, os.O_RDONLY | getattr(os,'O_NOFOLLOW',0))
+        with os.fdopen(fd,'rb',buffering=0) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise BusyFile(str(path)) from e
+            yield f
+
+@contextlib.contextmanager
+def project_lock(path: Path):
+    """Server-enforced exclusive SMB open; persistent lock file is never removed."""
+    if WINDOWS:
+        with win_open(path, 0xC0000000, 0, 4, 0x80 | 0x80000000 | 0x00200000, 'r+b') as f:
+            yield f
+    else:
+        import fcntl
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os,'O_NOFOLLOW',0), 0o600)
+        with os.fdopen(fd,'r+b',buffering=0) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise BusyFile(str(path)) from e
+            yield f
+
+@contextlib.contextmanager
+def partial_writer(path: Path):
+    if WINDOWS:
+        with win_open(path, 0xC0000000, 0, 4, 0x80 | 0x00200000, 'r+b') as f:
+            yield f
+    else:
+        import fcntl
+        fd=os.open(path, os.O_RDWR | os.O_CREAT | getattr(os,'O_NOFOLLOW',0), 0o600)
+        with os.fdopen(fd,'r+b',buffering=0) as f:
+            try: fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e: raise BusyFile(str(path)) from e
+            yield f
+
+def publish_no_replace(part: Path, final: Path):
+    if WINDOWS:
+        # MOVEFILE_WRITE_THROUGH only; never REPLACE_EXISTING or COPY_ALLOWED.
+        if not K.MoveFileExW(long_path(part), long_path(final), 8):
+            raise C.WinError(C.get_last_error())
+    else:
+        os.link(part, final, follow_symlinks=False)
+        part.unlink()
+
+def is_link(path: Path) -> bool:
+    s = path.lstat()
+    return stat.S_ISLNK(s.st_mode) or bool(getattr(s,'st_file_attributes',0) & 0x400)
+
+def check_components(path: Path):
+    """Check every existing component; never follow junctions/symlinks."""
+    for p in reversed((path,*path.parents)):
+        try:
+            if is_link(p):
+                raise OSError(f'Enlace o punto de reanálisis no permitido: {p}')
+        except FileNotFoundError:
+            continue
+
+def volume_info(root: str) -> dict:
+    if not WINDOWS:
+        s = os.stat(root)
+        return {'id': f'local:{s.st_dev}', 'label': root, 'fs': 'local', 'root': root}
+    label, fs = C.create_unicode_buffer(261), C.create_unicode_buffer(261)
+    serial, maxlen, flags = W.DWORD(), W.DWORD(), W.DWORD()
+    if not K.GetVolumeInformationW(root, label, len(label), C.byref(serial), C.byref(maxlen), C.byref(flags), fs, len(fs)):
+        raise C.WinError(C.get_last_error())
+    return {'id': f'{serial.value:08X}:{fs.value.upper()}', 'label': label.value or root, 'fs': fs.value, 'root': root}
+
+def drives() -> list[dict]:
+    if not WINDOWS:
+        return [volume_info('/')]
+    mask = K.GetLogicalDrives()
+    result = []
+    for i in range(26):
+        root = chr(65+i)+':\\'
+        if mask & (1<<i) and K.GetDriveTypeW(root) in (2,3):
+            try:
+                result.append(volume_info(root))
+            except OSError:
+                pass
+    return result
+
+def unc_path(path: str) -> str:
+    """Resolve drive mappings at setup; credentials stay in Windows."""
+    if not WINDOWS:
+        return os.path.abspath(path)
+    p = Path(path).absolute()
+    if str(p).startswith('\\\\'):
+        return str(p)
+    drive = p.drive
+    if not drive or K.GetDriveTypeW(drive+'\\') != 4:
+        raise ValueError('Selecciona una carpeta de red (unidad NAS o ruta UNC).')
+    size = W.DWORD(32768)
+    buf = C.create_unicode_buffer(size.value)
+    rc = M.WNetGetConnectionW(drive, buf, C.byref(size))
+    if rc:
+        raise OSError(rc, 'No se pudo resolver la unidad de red; introduce su ruta UNC.')
+    return str(Path(buf.value).joinpath(*p.parts[1:]))
