@@ -21,3 +21,12 @@ def test_license_file_detection():
     assert notice_file(Path('PyInstaller-6.22.3.dist-info/licenses/COPYING.txt'))
     assert notice_file(Path('something/LICENSE.txt'))
     assert not notice_file(Path('something/Qt6Core.dll'))
+
+
+def test_openssl_runtime_version_gate(tmp_path):
+    from tools.release_notices import check_openssl_versions
+    (tmp_path/'libcrypto-3.dll').write_bytes(b'OpenSSL 3.0.16 11 Feb 2025\x00')
+    assert check_openssl_versions(tmp_path,'3.0.16')[0]['version']=='3.0.16'
+    (tmp_path/'libcrypto-3-x64.dll').write_bytes(b'OpenSSL 3.5.9 29 Sep 2026\x00')
+    with pytest.raises(RuntimeError,match='Undocumented OpenSSL'):
+        check_openssl_versions(tmp_path,'3.0.16')

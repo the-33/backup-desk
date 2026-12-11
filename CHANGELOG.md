@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.2 — Continuous queue and remote activity
+- Drain the pending queue without the former 15-second rescan deadline; merge complete local discoveries between files.
+- Read each existing manifest once per reconciliation and group read-only destination metadata by directory. Preserve full write-time checks, SHA-256 verification, checkpoints and exclusive locking.
+- Probe local devices independently of NAS access and wake on Windows device changes, with polling fallback.
+- Publish scan activity before reconciliation; add a compact heartbeat and keep the shared snapshot schema compatible with 1.4.x.
+- Report examined files and scan duration; clarify update errors for private or unpublished repositories.
+- Fix pruning of unreachable OpenSSL dependency groups and reject unexpected crypto runtime versions; strengthen Windows TLS and running-installer CI checks.
+- No migration of existing NAS metadata or partials. Historical metrics and the folder-tree redesign are deferred to the next iteration.
+
 ## 1.4.1 — Installer lifecycle and first automatic update trial
 - Detect running Backup Desk before graphical setup; request normal tray exit, never force termination.
 - Separate payload installation from optional launch on the Finish page; silent setup never launches.

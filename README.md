@@ -80,12 +80,13 @@ SampleProject_BACKUP/
     disk.json          # optional physical drive fingerprint
     lock               # persistent file; exclusive SMB handle is the lock
     status.json        # recent shared activity and inventory snapshot
+    activity.json      # compact heartbeat of the exclusive writer (1.4.2+)
     records/           # per-file SHA-256 verification manifests
     partials/          # incomplete data and checkpoint journals
     conflicts/         # separate verified versions, never overwrite originals
 ```
 
-Do not edit or delete the metadata, checkpoints, partial files, lock or manifests. Never force-unlock a project by deleting its lock file. The monitor reports remote activity only when a recent snapshot and an incompatible lock indicate it. Offline or stale snapshots are not live status.
+Do not edit or delete the metadata, checkpoints, partial files, lock or manifests. Never force-unlock a project by deleting its lock file. The monitor reports remote activity only when recent telemetry and an incompatible lock indicate it. Version 1.4.2 publishes the scanning phase before reconciliation, refreshes compact activity independently of file transfers, and retains the older status.json schema for mixed 1.4.x clients. Offline or stale snapshots are not live status.
 
 ### Migration from versions 1.0–1.3
 
@@ -96,6 +97,14 @@ Close the previous application from the tray, then install the new version manua
 At first launch the new application acquires both local application locks and copies settings, client identity, theme, layout, update settings, notification history and logs from `%LOCALAPPDATA%\RodajeBackup` if present. It never overwrites different local state. A completed migration is recorded so that old settings cannot be reimported at every launch. The old directory is retained for manual recovery; its binaries are not copied into the new installation. The installer replaces the Start menu shortcut and removes the old startup registry entry. Do not start the old executable after migration; re-pin the new executable if an old taskbar shortcut remains.
 
 For **existing backups**, the `.rodaje-backup` namespace is retained deliberately. Existing records contain relative conflict paths, and all clients must agree on the same SMB lock and partials. The application opens this directory in place without moving, rewriting or rehashing metadata merely because the application was renamed. **New backups** use `.backup-desk`. If both namespaces exist, it refuses to write rather than guess which one is authoritative. Upgrade all clients to 1.4+ before opening newly created backups; versions 1.3 and older cannot recognize the new namespace. Never rename an active backup's metadata folder manually.
+
+## Queue scheduling and scanning (1.4.2)
+
+The local device probe and source discovery run separately from SMB I/O. Windows device-change messages request a new probe, with periodic polling as a fallback. The UI can show a locally detected volume while the shared identity is still being checked. Only the writer's full identity validation authorizes processing.
+
+Each reconciliation reads the existing manifests once, groups read-only destination metadata by directory and drains the eligible queue without the former 15-second scan deadline. Complete local discovery observations may extend the queue between files; new and changed files still wait for stability and undergo fresh source, destination and handle checks. While idle, periodic full reconciliations remain necessary to detect destination changes, errors, empty directories and manifest changes. An up-to-date profile normally reconciles again within 60 seconds or sooner when local files change. Initial reconciliation of a very large manifest catalog may still be slow on high-latency SMB. No shared inventory or heartbeat grants permission to overwrite or publish a file.
+
+The compact heartbeat is best-effort telemetry while the writer holds the existing exclusive project lock. The full status remains compatible with 1.4.0/1.4.1. Older observers do not read the compact heartbeat. Logs include the duration of successful reconciliations and the scan UI reports examined files rather than an invented percentage.
 
 ## Safety model and limitations
 
@@ -137,6 +146,6 @@ Also verify:
 
 The local configuration and logs are under `%LOCALAPPDATA%\BackupDesk`. Never commit settings, credentials, personal paths, media, NAS metadata or generated binaries. Keep public examples generic and audit the Git history before making it public.
 
-Version numbers live in `backup_desk/__init__.py`. `.github/workflows/windows.yml` builds Windows x64 on pushes to `main`, pull requests and stable SemVer tags. Pushing a tag matching the source version (e.g. `v1.4.0`) creates a draft release containing the ZIP and the graphical `BackupDesk-Setup-windows-x64.exe`, both with SHA-256 files, plus source and build metadata after successful tests/build. Review the bundled source manifest and third-party notices according to the maintainer checklist before publishing the draft. CI uses the selected Python 3.12 x64 interpreter, pinned primary dependencies, minimal PySide6 Essentials, and NSIS to wrap the exact ZIP. It tests the frozen GUI, installs the setup silently on the disposable runner, checks that it does not start the app, verifies the installed binary, reinstalls with a local state sentinel, and exercises the uninstaller without removing that sentinel. The CI package embeds its public repository name. Source-built installations can be configured through **Configurar actualizaciones** with the trusted `owner/repository` name. Migrated update settings retain their previous value, so enable or configure them manually if needed.
+Version numbers live in `backup_desk/__init__.py`. `.github/workflows/windows.yml` builds Windows x64 on pushes to `main`, pull requests and stable SemVer tags. Pushing a tag matching the source version (e.g. `v1.4.0`) creates a draft release containing the ZIP and the graphical `BackupDesk-Setup-windows-x64.exe`, both with SHA-256 files, plus source and build metadata after successful tests/build. Review the bundled source manifest and third-party notices according to the maintainer checklist before publishing the draft. CI uses the selected Python 3.12 x64 interpreter, pinned primary dependencies, minimal PySide6 Essentials, and NSIS to wrap the exact ZIP. It tests the frozen GUI, installs the setup silently on the disposable runner, checks that it does not start the app, verifies the installed binary, tests refusal of silent setup while the GUI is running, reinstalls with a local state sentinel, and exercises the uninstaller without removing that sentinel. The CI package embeds its public repository name. Source-built installations can be configured through **Configurar actualizaciones** with the trusted `owner/repository` name. Migrated update settings retain their previous value, so enable or configure them manually if needed.
 
 The updater checks public stable releases, verifies the GitHub asset digest and expected package layout/version, stages locally, drains the current file including verification, and swaps the installed application after exit. A failed immediate start triggers an attempted rollback. Previous binaries and update logs remain local; this is not a substitute for code signing or a guarantee against every startup failure. Releases of private repositories are not supported by this updater.

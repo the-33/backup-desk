@@ -431,3 +431,71 @@ def test_both_metadata_names_reserved(project,name):
     src,_,p=project;put(src,name+'/ignored',b'data');e=new(p);ready(e)
     assert e.scan_errors and e.entries==[]
     assert not (p.destination/name/'ignored').exists()
+
+
+def test_slow_small_files_drain_without_full_rescan(project,monkeypatch):
+    src,_,p=project
+    for i in range(12): put(src,f'folder/{i:02}.txt',str(i).encode())
+    e=new(p); e.cycle()
+    e.seen={k:(s,time.monotonic()-100) for k,(s,t) in e.seen.items()}
+    elapsed=[0.]; clock=time.monotonic
+    monkeypatch.setattr(eng.time,'monotonic',lambda:clock()+elapsed[0])
+    process=e.process; scans=[]; scan=e.scan
+    def counted_scan(): scans.append(1); scan()
+    def slow_file(entry):
+        process(entry); elapsed[0]+=20 # exceeds the old 15-second queue limit per file
+    e.scan=counted_scan; e.process=slow_file; e.cycle()
+    assert len(scans)==1 and e.last_snapshot['complete']==12
+    assert all((p.destination/f'folder/{i:02}.txt').read_bytes()==str(i).encode() for i in range(12))
+
+
+def test_reconciliation_reads_each_manifest_once(project,monkeypatch):
+    src,_,p=project
+    for i in range(25): put(src,f'folder/{i}.txt',b'data')
+    e=new(p); ready(e)
+    original=eng.read_json; reads=[]
+    def tracked(path,*args,**kwargs):
+        if path.parent==e.store.records: reads.append(path)
+        return original(path,*args,**kwargs)
+    monkeypatch.setattr(eng,'read_json',tracked)
+    e.cycle()
+    assert len(reads)==25 and len(set(reads))==25
+    assert e.last_snapshot['complete']==25
+    # A missing destination must not be reported as still verified.
+    (p.destination/'folder/0.txt').unlink(); e.cycle()
+    assert (p.destination/'folder/0.txt').read_bytes()==b'data'
+
+
+def test_discovery_updates_queue_without_authorizing_writes(project):
+    src,_,p=project; put(src,'old.txt',b'old'); e=new(p); ready(e)
+    f=put(src,'new.txt',b'new'); old=src/'old.txt'; old.unlink(); st=f.stat()
+    e.discovery=(str(e.source),e.last_scan+1,{'new.txt':eng.Entry('new.txt',st.st_size,st.st_mtime_ns)})
+    assert e.merge_discovery()
+    assert [x.state for x in e.entries]==['Esperando estabilidad']
+    assert (p.destination/'old.txt').read_bytes()==b'old'
+    assert not (p.destination/'new.txt').exists()
+    assert e.store.catalog['old.txt']['sha256']
+    e.seen={k:(s,time.monotonic()-100) for k,(s,t) in e.seen.items()}
+    e.promote_stable(); assert e.entries[0].state=='Pendiente'
+
+
+def test_heartbeat_refreshes_slow_remote_scan(project,monkeypatch):
+    src,_,p=project; put(src,'clip',b'data'); writer=eng.Engine(p,lambda _:None,client_id='writer'); ready(writer)
+    snap=read_json(writer.store.snapshot)
+    snap.update(phase='Escaneando',time=time.time()-100)
+    eng.atomic_json(writer.store.snapshot,snap)
+    eng.atomic_json(writer.store.activity,{**snap,'time':time.time(),'scan_count':47,'message':'Escaneando · 47 archivos examinados'})
+    monkeypatch.setattr(Profile,'resolve',lambda self:None)
+    events=[]; reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.cycle(); d=events[-1]
+        assert d['remote_active'] and d['phase']=='Actividad remota: Escaneando'
+        assert d['local_phase']=='Esperando disco' and d['scan_count']==47
+        assert '47 archivos' in d['message']
+    reader.cycle(); assert not events[-1]['remote_active']
+
+
+def test_local_probe_before_network_failure(project,monkeypatch):
+    src,base,p=project; base.rmdir(); e=new(p)
+    assert e.probe_local()==src and e.local_probe[1]==src
+    e.cycle(); assert e.phase=='Esperando NAS' and not base.exists()

@@ -105,3 +105,11 @@ def test_installation_identity_persists(tmp_path,monkeypatch):
     a=config.local_client_id(); assert len(a)==32 and config.local_client_id()==a
     monkeypatch.setattr(config,'DATA',tmp_path/'second')
     assert config.local_client_id()!=a
+
+
+def test_latest_private_repo_clear_message(monkeypatch):
+    from urllib.error import HTTPError
+    def fail(url): raise HTTPError(url,404,'Not Found',{},None)
+    monkeypatch.setattr(updater,'request',fail)
+    with pytest.raises(ValueError,match='Repositorio privado.*404'):
+        updater.latest('owner/repo')

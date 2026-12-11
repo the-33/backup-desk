@@ -1,14 +1,26 @@
-# Backup Desk 1.4.1 — Installer lifecycle and update trial
+# Backup Desk 1.4.2 — Continuous queue and remote activity
 
-Apply to the source repository after the 1.4.0 installer extraction fix. This patch changes the release version, installer and Windows CI, not backup data or the transfer engine. No local rebuild or reinstall on the first PC: keep its installed 1.4.0 to exercise the actual updater.
+Apply to the 1.4.1 source checkout. Extract this ZIP directly into the repository root. Do not reinstall the first PC: keep its installed 1.4.0 to exercise the real automatic updater. Keep the second PC on 1.4.1 to test the graphical upgrade with the application running.
 
-1. Extract this ZIP into `C:\Projects\BackupDesk` (direct project root). Run `.\.venv\Scripts\python.exe -m pytest -q`.
-2. Review `git diff --stat` and `git status --short`, stage, commit and push main. Confirm the Windows CI job passes, including silent installation, reinstallation and uninstallation.
-3. Create and push annotated tag `v1.4.1` after CI passes. The workflow creates a draft. Do not overwrite or reuse the `v1.4.0` tag.
-4. Review the exact release artifacts, checksums and distribution license/source checklist. The updater only supports public stable GitHub releases. Do not publish binaries until their redistribution obligations are resolved. It is not necessary to publish the 1.4.0 draft first.
-5. After the new release is public and stable, configure the installed 1.4.0 via its tray menu (Configurar actualizaciones) with the public `owner/backup-desk` repository on your own PC; do not commit personal settings. The updater checks the new release, waits until the current file finishes, verifies the package and replaces local binaries. Inspect `%LOCALAPPDATA%\BackupDesk\update.log`. A ZIP-only installation may not register an uninstaller; installing via graphical setup is necessary for that registration.
-6. On the second PC, use the new graphical setup, test Finish with launch checked/unchecked, and attach the existing NAS backup in observer mode. Test the SMB locks separately before moving the disk. Preserve the only original copy.
+## Build and validate
 
-This patch deliberately defers scan scheduling, historical speed/ETA and folder-tree/inventory improvements to the next version, keeping the backup engine unchanged for the first two-PC trial. The installer asks the user to close normally; it does not kill a running backup. Silent operation must fail if an app is open. The uninstaller preserves local configuration and previous binaries, never reads or deletes NAS files.
+```powershell
+Set-Location C:\Projects\BackupDesk
+Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.4.2.zip" -DestinationPath . -Force
+.\.venv\Scripts\python.exe -m pytest -q
+git status --short
+git diff --stat
+```
 
-Windows/NSIS compilation and behavioral tests are pending in GitHub Actions. Static checks do not substitute for a real installer test. The executable remains unsigned.
+Review changes before staging. Commit/push, wait for the Windows workflow (including running-installer refusal, TLS, install/reinstall/uninstall). Create the annotated tag `v1.4.2` only after CI passes. The tagged workflow creates a draft; verify both package checksums and the exact binary inventory and source/notice obligations before public distribution. Do not publish v1.4.0 or v1.4.1 drafts just to test upgrades. A 1.4.0 client can update directly to 1.4.2. The ZIP/EXE are unsigned. Public repository visibility also exposes eligible Actions artifacts; review old artifacts and history before the switch.
+
+## Runtime validation
+
+- On the second PC, start 1.4.2 setup with 1.4.1 running. It should request normal tray exit (Retry/Cancel). Cancel should leave the old application intact. Start again, close normally, Retry, complete installation, and verify 1.4.2.
+- Attach the existing NAS profile and original volume. Keep the other PC as a monitor. Compare scan count, scan duration (`backup.log`), time to first transfer, and gaps between small files. Check several completed files' independent SHA-256 values. A scan can still be slow initially; it must not repeat after every small file.
+- The first PC remains on 1.4.0 until the reviewed 1.4.2 stable release is public. Then use the existing automatic update menu. Verify version and `%LOCALAPPDATA%\BackupDesk\update.log`; confirm the configuration and profile persist. An installation originally made from ZIP may still need the graphical setup to register the uninstaller.
+- Repeat on both 1.4.2 clients with a synthetic isolated test profile before deliberate simultaneous writer or disconnect tests. Confirm remote scanning/verification is reported, remote lock release is observed, checkpoint continuation and final digest are correct. Do not force-unlock or delete partials; do not move a drive while it is in use.
+
+## Scope and limitations
+
+This version focuses on the engine, discovery, telemetry and packaging. It retains the existing shared metadata namespace, manifests, checkpoint format, lock and non-overwriting publication. It adds `activity.json` as best-effort compact telemetry only. Older 1.4.x clients ignore it and still read `status.json`. Full NAS reconciliation is still periodic and may be slow over high-latency SMB; it is no longer forced after each 15-second processing window. Local discovery uses metadata; a complete SHA-256 audit is still necessary to detect changes with identical metadata. Windows device events, real SMB performance, graphical installer/automatic updates, and exact new binary licensing have to be validated on Windows. The next iteration will cover the remaining historical speed/ETA and full folder tree/inventory UI changes.

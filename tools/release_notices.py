@@ -7,6 +7,7 @@ import importlib.metadata as md
 import json
 from pathlib import Path
 import platform
+import ssl
 import re
 import shutil
 import sys
@@ -32,6 +33,19 @@ def notice_file(path: Path) -> bool:
     name = path.name.lower()
     return (path.suffix.lower() not in {'.py', '.pyc', '.pyo', '.dll', '.pyd', '.exe'} and ('licenses' in parts or 'licences' in parts or
             name.startswith(('license', 'licence', 'copying', 'copyright', 'notice', 'third_party', 'third-party'))))
+
+
+def check_openssl_versions(output: Path, expected: str):
+    """Fail rather than silently ship a second undocumented crypto runtime."""
+    found=[]
+    for p in sorted(output.rglob('*.dll')):
+        if not p.name.lower().startswith('libcrypto-3'): continue
+        versions={v.decode('ascii') for v in re.findall(rb'OpenSSL (3\.\d+\.\d+)\b',p.read_bytes())}
+        if versions!={expected}:
+            raise RuntimeError(f'Undocumented OpenSSL runtime {p.name}: {sorted(versions)}; expected {expected}')
+        found.append({'path':p.relative_to(output).as_posix(),'version':expected})
+    if not found: raise RuntimeError('No CPython OpenSSL 3 crypto runtime found')
+    return found
 
 
 def collect(output: Path, repo: str, commit: str, upstream_notices=False) -> None:
@@ -84,6 +98,7 @@ def collect(output: Path, repo: str, commit: str, upstream_notices=False) -> Non
         from upstream_notices import collect as collect_upstream
         upstream = collect_upstream(output, qt, python)
         links['OpenSSL (CPython runtime)'] = upstream['OpenSSL (CPython runtime)']['source']
+    crypto = check_openssl_versions(output,ssl.OPENSSL_VERSION.split()[1]) if sys.platform=='win32' else []
     binaries = []
     for p in sorted(output.rglob('*')):
         if p.is_file() and p.suffix.lower() in {'.dll', '.pyd', '.exe'}:
@@ -92,7 +107,7 @@ def collect(output: Path, repo: str, commit: str, upstream_notices=False) -> Non
             binaries.append({'path': p.relative_to(output).as_posix(), 'sha256': digest})
     report = {'repository': repo, 'commit': commit, 'python': python, 'qt': qt, 'pyside6': pyside,
               'shiboken6': shiboken6.__version__, 'pyinstaller': installer, 'upstream_source': links,
-              'upstream_notices': upstream, 'python_notice_files': python_notices, 'build_environment': packages, 'native_binaries': binaries}
+              'upstream_notices': upstream, 'python_notice_files': python_notices, 'build_environment': packages, 'native_binaries': binaries, 'openssl_runtime_files': crypto}
     (output / 'BUILD-DEPENDENCIES.json').write_text(json.dumps(report, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
     own = f'https://github.com/{repo}/archive/{commit}.zip' if repo and commit else 'The source checkout used for this local build.'
     lines = ['# Corresponding source and build provenance', '', 'Backup Desk (GPL-3.0-only): ' + own, '',

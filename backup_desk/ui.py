@@ -556,6 +556,14 @@ class MainWindow(QMainWindow):
         p=self.selected()
         if not p:return
         self.open_path(p.destination)
+    def nativeEvent(self,eventType,message):
+        if sys.platform=='win32':
+            try:
+                from ctypes.wintypes import MSG
+                if bytes(eventType)==b'windows_generic_MSG' and MSG.from_address(int(message)).message==0x0219: # WM_DEVICECHANGE
+                    for w in getattr(self,'workers',{}).values(): w.engine.wake_discovery.set()
+            except (TypeError,ValueError,AttributeError): pass
+        return super().nativeEvent(eventType,message)
     def receive(self,pid,d):
         if pid not in self.workers:return
         self.snapshots[pid]=d
@@ -566,10 +574,17 @@ class MainWindow(QMainWindow):
         p=self.selected();d=self.snapshots.get(self.current_id,{})
         for b in (self.pause,self.audit,self.open_dest):b.setEnabled(p is not None)
         self.title.setText(p.name if p else 'Tus respaldos');self.message.setText(d.get('message','Selecciona un disco, una carpeta y el destino NAS.'))
-        self.paths.setText(f"<b>Origen en este equipo:</b> {escape(str(d.get('source') or 'Disco no detectado'))}<br><b>Destino:</b> {escape(str(p.destination if p else '—'))}")
-        w=self.workers.get(p.id) if p else None;self.pause.setText('Reanudar' if w and (w.paused.is_set() or w.stop.is_set()) else 'Pausar')
+        w=self.workers.get(p.id) if p else None
+        local=str(d.get('source') or 'Disco no detectado')
+        probe=w.engine.local_probe if w else None
+        if probe and time.monotonic()-probe[0]<15:
+            if probe[1] is None: local='Disco no detectado' if not probe[2] else 'Identidad local sin confirmar'
+            elif str(probe[1])!=d.get('source') or d.get('nas_online') is not True: local=f'{probe[1]} (detectado localmente; NAS por confirmar)'
+            else: local=str(probe[1])
+        self.paths.setText(f"<b>Origen en este equipo:</b> {escape(local)}<br><b>Destino:</b> {escape(str(p.destination if p else '—'))}")
+        self.pause.setText('Reanudar' if w and (w.paused.is_set() or w.stop.is_set()) else 'Pausar')
         phase=d.get('phase','Conectando' if p else 'Crea un perfil para empezar')
-        active=bool(p and not d.get('stale') and (phase.startswith(('Conectando','Esperando NAS','Esperando bloqueo','Escaneando','Preparado','Actividad remota','Leyendo','Verificando','Comprobando','Copiando','Guardando','Publicando','Registrando','Abriendo','Reparando','Pendientes / esperando'))))
+        active=bool(p and not d.get('stale') and (phase.startswith(('Conectando','Esperando NAS','Esperando bloqueo','Escaneando','Preparado','Esperando estabilidad','Actividad remota','Leyendo','Verificando','Comprobando','Copiando','Guardando','Publicando','Registrando','Abriendo','Reparando','Pendientes / esperando'))))
         # NAS waits can legitimately be marked stale; distinguish the local
         # retry operation from any old remote transfer.
         if p and phase.startswith(('Esperando NAS','Esperando bloqueo')):active=True

@@ -71,6 +71,23 @@ jobs:
           $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BackupDesk'
           if (-not (Test-Path -LiteralPath $uninstall -PathType Leaf)) { throw 'Uninstaller missing' }
           if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -ne $version) { throw 'Uninstall registry version mismatch' }
+          # The installed GUI must stay alive if silent setup detects it.
+          # Disposable runner, no real backup profiles. Only this process is stopped.
+          $before = (Get-FileHash $installed).Hash
+          $running = Start-Process -FilePath $installed -ArgumentList '--tray' -PassThru
+          try {
+            Start-Sleep -Seconds 3
+            $running.Refresh()
+            if ($running.HasExited) { throw 'Installed GUI exited before running-installer test' }
+            $busySetup = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+            if ($busySetup.ExitCode -eq 0) { throw 'Silent setup did not reject running application' }
+            $running.Refresh()
+            if ($running.HasExited) { throw 'Setup terminated the running application' }
+            if ((Get-FileHash $installed).Hash -ne $before) { throw 'Busy setup changed the installed binary' }
+          } finally {
+            $running.Refresh()
+            if (-not $running.HasExited) { Stop-Process -Id $running.Id -Force; $running.WaitForExit() }
+          }
           # Reinstall over the first installation, retaining independent local state.
           $sentinel = Join-Path $root 'ci-preserve-state.txt'
           'keep local state' | Set-Content -LiteralPath $sentinel

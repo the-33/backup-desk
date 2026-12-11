@@ -1,6 +1,6 @@
 """Stable public GitHub releases. Download into private local staging; never touch NAS."""
 from __future__ import annotations
-import hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.request, urllib.error, zipfile
 from pathlib import Path, PurePosixPath
 from . import __version__
 from .config import DATA, atomic_json, read_json
@@ -50,8 +50,13 @@ def select_release(data,repo,current=__version__):
     return {'tag':tag,'url':expected,'sha':sha[7:],'size':size}
 
 def latest(repo):
-    with request(f'https://api.github.com/repos/{valid_repo(repo)}/releases/latest') as r:
-        return select_release(json.load(r),repo)
+    try:
+        with request(f'https://api.github.com/repos/{valid_repo(repo)}/releases/latest') as r:
+            return select_release(json.load(r),repo)
+    except urllib.error.HTTPError as ex:
+        if ex.code==404:
+            raise ValueError('Repositorio privado, inexistente o sin release pública estable (404)') from ex
+        raise
 
 def extract_package(archive,stage,tag):
     stage.mkdir(exist_ok=False)

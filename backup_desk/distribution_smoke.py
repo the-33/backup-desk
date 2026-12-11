@@ -2,13 +2,19 @@
 def run():
     import hashlib
     import ssl
+    import sys
     from PySide6.QtCore import QTimer
     from PySide6.QtGui import QImage
     from PySide6.QtWidgets import QApplication, QLabel
-    from PySide6.QtNetwork import QNetworkAccessManager
+    from PySide6.QtNetwork import QNetworkAccessManager, QSslSocket
     from .ui import apply_theme, icon, SpeedGraph
     app = QApplication(['Backup Desk distribution self-test'])
     assert ssl.OPENSSL_VERSION and hashlib.sha256(b'backup').digest()
+    assert ssl.create_default_context()
+    if sys.platform=='win32':
+        assert 'schannel' in QSslSocket.availableBackends()
+        assert QSslSocket.setActiveBackend('schannel') or QSslSocket.activeBackend()=='schannel'
+        assert QSslSocket.supportsSsl()
     network = QNetworkAccessManager(app)
     assert network is not None
     assert not icon().isNull()

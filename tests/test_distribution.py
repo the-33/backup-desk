@@ -75,3 +75,17 @@ def test_uninstall_targets_installed_app_only():
     assert 'Stop-Process' not in script
     assert 'settings.json' not in script
     assert 'Remove-ItemProperty' in script
+
+
+def test_prune_unreachable_openssl_pair(tmp_path,monkeypatch):
+    imports={'_ssl.pyd':['libssl-3.dll'],'libssl-3.dll':['libcrypto-3.dll'],
+             'libcrypto-3.dll':[], 'libssl-3-x64.dll':['libcrypto-3-x64.dll'],
+             'libcrypto-3-x64.dll':[]}
+    for name in imports: (tmp_path/name).touch()
+    class PE:
+        def __init__(self,path,**kwargs): self.DIRECTORY_ENTRY_IMPORT=[types.SimpleNamespace(dll=x.encode()) for x in imports[Path(path).name]]
+        def parse_data_directories(self,**kwargs): pass
+        def close(self): pass
+    monkeypatch.setitem(sys.modules,'pefile',types.SimpleNamespace(PE=PE,DIRECTORY_ENTRY={'IMAGE_DIRECTORY_ENTRY_IMPORT':1,'IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT':2}))
+    prune(tmp_path)
+    assert {p.name for p in tmp_path.iterdir()}=={'_ssl.pyd','libssl-3.dll','libcrypto-3.dll'}
