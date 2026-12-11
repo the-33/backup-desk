@@ -1,13 +1,33 @@
-# Backup Desk 1.4.0 — preparation for public distribution
+# Backup Desk 1.4.0 — Installer and distribution refinement
 
-This patch changes only licensing, documentation, build provenance and release CI. No application source, profiles, installed binaries or NAS metadata are changed. It is not a new application version. Apply on the already migrated 1.4.0 source repository. No need to close the running application or rebuild the local installation.
+Apply on top of 1.4.0 + the GPL publication patch. The version and backup engine are unchanged. Existing installed backups may continue while source files are updated and CI builds. Close the running application before installing any new binary.
 
-1. Extract this ZIP directly into the repository root, preserving paths and replacing files.
-2. Run `.\.venv\Scripts\python.exe -m pytest -q` (expected 120 passing on Windows with Qt).
-3. Review `git status --short` and `git diff`. Stage `LICENSE`, `licenses/`, `THIRD_PARTY_NOTICES.md`, `tools/release_notices.py`, `tests/test_release_notices.py`, `build.ps1`, `.github/workflows/windows.yml`, `README.md`, and `CHANGELOG.md`. README_PARCHE.md is local only; if previously tracked, review its diff explicitly.
-4. Commit, push main, and validate the private CI run. Download the artifact; review `BackupDesk-source-info.md`, `BackupDesk-build-dependencies.json`, and the contents of the binary ZIP (LICENSE, licenses/, SOURCE.md, THIRD_PARTY_NOTICES.md). The source URLs represent upstream releases, not proof of matching build patches. Follow the checklist in THIRD_PARTY_NOTICES.md before distributing binaries. Do not publish the prior pre-license artifact.
-5. A matching version tag triggers a draft release (not a public release). Publish it only after confirming license and corresponding source obligations and checking the artifact. The updater does not consume drafts.
+```powershell
+Set-Location C:\Projects\BackupDesk
+$zip = "$HOME\Downloads\OperaGX\BackupDesk-1.4.0-installer.zip"
+Expand-Archive -Path $zip -DestinationPath . -Force
+.\.venv\Scripts\python.exe -m pytest -q
+git add -A
+git diff --cached --stat
+git commit -m "build: add standalone Windows installer and refine distribution"
+git push origin main
+gh run watch --exit-status
+```
 
-The GPLv3 license applies to Backup Desk's own code. It permits commercial distribution under its conditions. Qt, PySide6, CPython, PyInstaller and other bundled components keep their own terms.
+The local environment can retain older installed Qt Addons; the clean CI environment installs only pinned Essentials. CI validates Python 3.12 x64, removes unneeded Qt binaries only after checking PE imports, collects upstream notices, checks the frozen GUI, compiles the NSIS installer and silently installs/tests it. The installer wraps the exact ZIP and calls the existing installation script. No Python or administrator privileges needed. It has no automatic uninstaller yet. The binary and setup are unsigned.
 
-Validation here: 108 tests pass; the Qt test module is skipped without PySide6. The actual Windows packaging step and audit of third-party binary provenance must still be validated on the private CI runner.
+After the new main CI run succeeds, and **only if v1.4.0 is still a private unpublished draft**, replace the draft/tag:
+
+```powershell
+gh release view v1.4.0 --json isDraft,tagName
+# Confirm isDraft=true before continuing.
+gh release delete v1.4.0 --yes
+if ($LASTEXITCODE -ne 0) { throw 'Draft deletion failed' }
+git push origin --delete v1.4.0
+if ($LASTEXITCODE -ne 0) { throw 'Remote tag deletion failed' }
+git tag -d v1.4.0
+git tag -a v1.4.0 -m "Backup Desk 1.4.0 - First public release"
+git push origin v1.4.0
+```
+
+Wait for the new CI result and review the regenerated draft's six assets. Download to a **new directory**, verify both SHA-256 files, inspect bundled notices and corresponding source, and test the installer on a separate machine. Do not publish before reviewing binary redistribution permissions and source availability. Source URLs/notice collection are not legal certification.

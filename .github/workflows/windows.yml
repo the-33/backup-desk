@@ -21,11 +21,22 @@ jobs:
         run: |
           $version = python -c "from backup_desk import __version__; print(__version__)"
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Tag/version mismatch' }
-          ./build.ps1 -ReleaseRepository $env:GITHUB_REPOSITORY
+          $python = (Get-Command python -CommandType Application).Source
+          ./build.ps1 -ReleaseRepository $env:GITHUB_REPOSITORY -PythonExecutable $python
+      - name: Prepare installer compiler and notices
+        shell: pwsh
+        run: |
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path $nsis)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+          }
+          $version = python -c "from backup_desk import __version__; print(__version__)"
+          ./installer/build-setup.ps1 -Version $version -PrepareOnly
       - name: Archive Windows application
         shell: pwsh
         run: |
-          foreach ($file in @('LICENSE','THIRD_PARTY_NOTICES.md','SOURCE.md','BUILD-DEPENDENCIES.json','licenses/LGPL-3.0.txt')) {
+          foreach ($file in @('LICENSE','THIRD_PARTY_NOTICES.md','SOURCE.md','BUILD-DEPENDENCIES.json','licenses/LGPL-3.0.txt','licenses/upstream/NOTICE-SOURCES.json','licenses/NSIS/SOURCE.txt')) {
             if (-not (Test-Path (Join-Path 'dist/BackupDesk' $file) -PathType Leaf)) { throw "Missing distribution notice: $file" }
           }
           Copy-Item 'dist/BackupDesk/SOURCE.md' 'BackupDesk-source-info.md'
@@ -33,12 +44,33 @@ jobs:
           Compress-Archive -Path 'dist/BackupDesk/*' -DestinationPath BackupDesk-windows-x64.zip
           $hash = (Get-FileHash BackupDesk-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  BackupDesk-windows-x64.zip" | Set-Content -Encoding ascii BackupDesk-windows-x64.zip.sha256
+      - name: Build and verify standalone Windows installer
+        shell: pwsh
+        run: |
+          $version = python -c "from backup_desk import __version__; print(__version__)"
+          ./installer/build-setup.ps1 -Version $version
+          $setup = (Resolve-Path 'BackupDesk-Setup-windows-x64.exe').Path
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          "$hash  BackupDesk-Setup-windows-x64.exe" | Set-Content -Encoding ascii 'BackupDesk-Setup-windows-x64.exe.sha256'
+          # Fresh disposable runner: install the exact standalone release silently.
+          $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            Get-Content (Join-Path $env:TEMP 'BackupDesk-setup.log') -ErrorAction SilentlyContinue
+            throw "Installer exit code: $($process.ExitCode)"
+          }
+          $installed = Join-Path $env:LOCALAPPDATA 'BackupDesk/App/BackupDesk.exe'
+          if (-not (Test-Path $installed)) { throw 'Installer did not install BackupDesk.exe' }
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'dist/BackupDesk/BackupDesk.exe').Hash) { throw 'Installed binary mismatch' }
+          ./.venv/Scripts/python.exe tools/smoke_distribution.py $installed
+          if ($LASTEXITCODE -ne 0) { throw 'Installed application smoke test failed' }
       - uses: actions/upload-artifact@v6
         with:
           name: BackupDesk-windows-x64
           path: |
             BackupDesk-windows-x64.zip
             BackupDesk-windows-x64.zip.sha256
+            BackupDesk-Setup-windows-x64.exe
+            BackupDesk-Setup-windows-x64.exe.sha256
             BackupDesk-source-info.md
             BackupDesk-build-dependencies.json
   release:
@@ -54,4 +86,4 @@ jobs:
       - name: Prepare draft release for licensing review
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" BackupDesk-windows-x64.zip BackupDesk-windows-x64.zip.sha256 BackupDesk-source-info.md BackupDesk-build-dependencies.json --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --notes "Licensed under GPL-3.0-only. See BackupDesk-source-info.md for source and build provenance. Review the distribution notices before publishing this draft." --title "Backup Desk $GITHUB_REF_NAME"
+        run: gh release create "$GITHUB_REF_NAME" BackupDesk-windows-x64.zip BackupDesk-windows-x64.zip.sha256 BackupDesk-Setup-windows-x64.exe BackupDesk-Setup-windows-x64.exe.sha256 BackupDesk-source-info.md BackupDesk-build-dependencies.json --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --notes "Licensed under GPL-3.0-only. See BackupDesk-source-info.md for source and build provenance. Review the distribution notices before publishing this draft." --title "Backup Desk $GITHUB_REF_NAME"

@@ -30,3 +30,9 @@ notifications.json
 .rodaje-backup-smb-probe/
 migration-v1.json
 README_PARCHE.md
+
+# Generated release assets
+BackupDesk-windows-x64.zip*
+BackupDesk-Setup-windows-x64.exe*
+BackupDesk-source-info.md
+BackupDesk-build-dependencies.json

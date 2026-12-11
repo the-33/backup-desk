@@ -1,0 +1,42 @@
+from pathlib import Path
+import sys
+import types
+import pytest
+from tools.prune_distribution import candidates, prune
+from tools.upstream_notices import is_notice
+from tools.release_notices import notice_file
+
+
+def test_prune_only_optional_files(tmp_path):
+    for name in ('Qt6Widgets.dll', 'Qt6Pdf.dll', 'qpdf.dll', 'qwindows.dll', 'opengl32sw.dll', 'qtvirtualkeyboardplugin.dll', 'Qt6Qml.dll'):
+        (tmp_path / name).touch()
+    assert {p.name for p in candidates(tmp_path)} == {'Qt6Pdf.dll','qpdf.dll','opengl32sw.dll','qtvirtualkeyboardplugin.dll','Qt6Qml.dll'}
+
+
+def test_prune_refuses_imported_library(tmp_path, monkeypatch):
+    (tmp_path/'Qt6Widgets.dll').touch(); (tmp_path/'Qt6Qml.dll').touch()
+    class PE:
+        def __init__(self,*args,**kwargs): self.DIRECTORY_ENTRY_IMPORT = [types.SimpleNamespace(dll=b'Qt6Qml.dll')]
+        def parse_data_directories(self,**kwargs): pass
+        def close(self): pass
+    monkeypatch.setitem(sys.modules,'pefile',types.SimpleNamespace(PE=PE,DIRECTORY_ENTRY={'IMAGE_DIRECTORY_ENTRY_IMPORT':1,'IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT':2}))
+    with pytest.raises(RuntimeError): prune(tmp_path)
+    assert (tmp_path/'Qt6Qml.dll').exists()
+
+
+def test_notice_collection_excludes_python_modules():
+    assert notice_file(Path('pkg/licenses/LICENSE.txt'))
+    assert not notice_file(Path('pkg/licenses/__init__.py'))
+    assert not notice_file(Path('pkg/licenses/__pycache__/x.pyc'))
+    assert is_notice('src/3rdparty/lib/qt_attribution.json')
+    assert is_notice('src/3rdparty/lib/COPYING')
+    assert not is_notice('src/3rdparty/lib/LICENSE.py')
+
+
+def test_installer_and_updater_use_identical_zip():
+    root=Path(__file__).resolve().parents[1]
+    from backup_desk.updater import ASSET
+    script=(root/'installer/setup.nsi').read_text(encoding='utf-8')
+    assert ASSET in script and 'RequestExecutionLevel user' in script
+    assert 'ExecWait' in script and 'SetErrorLevel 1' in script
+    assert 'install-release.ps1' in (root/'installer/install-payload.ps1').read_text(encoding='utf-8')

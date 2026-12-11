@@ -30,11 +30,11 @@ def source_links(qt: str, pyside: str, python: str, pyinstaller: str) -> dict[st
 def notice_file(path: Path) -> bool:
     parts = [p.lower() for p in path.parts]
     name = path.name.lower()
-    return ('licenses' in parts or 'licences' in parts or
-            name.startswith(('license', 'licence', 'copying', 'copyright', 'notice', 'third_party', 'third-party')))
+    return (path.suffix.lower() not in {'.py', '.pyc', '.pyo', '.dll', '.pyd', '.exe'} and ('licenses' in parts or 'licences' in parts or
+            name.startswith(('license', 'licence', 'copying', 'copyright', 'notice', 'third_party', 'third-party'))))
 
 
-def collect(output: Path, repo: str, commit: str) -> None:
+def collect(output: Path, repo: str, commit: str, upstream_notices=False) -> None:
     from PySide6 import __version__ as pyside
     from PySide6.QtCore import qVersion
     import shiboken6
@@ -79,6 +79,11 @@ def collect(output: Path, repo: str, commit: str) -> None:
             dst = notices / ('CPython-' + name)
             shutil.copy2(src, dst)
             python_notices.append(dst.relative_to(output).as_posix())
+    upstream = {}
+    if upstream_notices:
+        from upstream_notices import collect as collect_upstream
+        upstream = collect_upstream(output, qt, python)
+        links['OpenSSL (CPython runtime)'] = upstream['OpenSSL (CPython runtime)']['source']
     binaries = []
     for p in sorted(output.rglob('*')):
         if p.is_file() and p.suffix.lower() in {'.dll', '.pyd', '.exe'}:
@@ -87,7 +92,7 @@ def collect(output: Path, repo: str, commit: str) -> None:
             binaries.append({'path': p.relative_to(output).as_posix(), 'sha256': digest})
     report = {'repository': repo, 'commit': commit, 'python': python, 'qt': qt, 'pyside6': pyside,
               'shiboken6': shiboken6.__version__, 'pyinstaller': installer, 'upstream_source': links,
-              'python_notice_files': python_notices, 'build_environment': packages, 'native_binaries': binaries}
+              'upstream_notices': upstream, 'python_notice_files': python_notices, 'build_environment': packages, 'native_binaries': binaries}
     (output / 'BUILD-DEPENDENCIES.json').write_text(json.dumps(report, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
     own = f'https://github.com/{repo}/archive/{commit}.zip' if repo and commit else 'The source checkout used for this local build.'
     lines = ['# Corresponding source and build provenance', '', 'Backup Desk (GPL-3.0-only): ' + own, '',
@@ -106,5 +111,6 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('--repo', default='')
     parser.add_argument('--commit', default='')
+    parser.add_argument('--upstream-notices', action='store_true')
     args = parser.parse_args()
-    collect(args.output, args.repo, args.commit)
+    collect(args.output, args.repo, args.commit, args.upstream_notices)

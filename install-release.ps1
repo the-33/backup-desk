@@ -1,4 +1,4 @@
-param([switch]$NoStartup)
+param([switch]$NoStartup,[switch]$NoLaunch)
 $ErrorActionPreference = 'Stop'
 if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw 'Close Backup Desk from the tray before installing.' }
 $root = Join-Path $env:LOCALAPPDATA 'BackupDesk'
@@ -35,5 +35,5 @@ New-Item -Path $run -Force | Out-Null
 if ($startup) { New-ItemProperty -Path $run -Name 'BackupDesk' -Value ('"' + $exe + '" --tray') -PropertyType String -Force | Out-Null }
 else { Remove-ItemProperty -Path $run -Name 'BackupDesk' -ErrorAction SilentlyContinue }
 Remove-ItemProperty -Path $run -Name 'RodajeBackup' -ErrorAction SilentlyContinue
-Start-Process -FilePath $exe -WorkingDirectory $dest
+if (-not $NoLaunch) { Start-Process -FilePath $exe -WorkingDirectory $dest }
 Write-Host 'Backup Desk installed. No Python or administrator privileges required.' -ForegroundColor Green

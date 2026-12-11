@@ -1,5 +1,13 @@
 # Changelog
 
+### 1.4.0 publication refinement
+
+- Use Python 3.12 x64 explicitly in CI and pin primary build dependencies.
+- Use PySide6 Essentials and prune unused Qt features with PE import checks.
+- Collect additional versioned upstream notices and validate the frozen GUI.
+- Build a standalone per-user NSIS installer from the exact portable ZIP; test silent installation on CI.
+- Retain the ZIP asset name and update protocol. No backup-engine changes.
+
 ## 1.4.0 — Public release preparation
 - License project code under GPL-3.0-only; include third-party notices and exact build provenance in distribution packages. Generate release drafts for manual redistribution review and use Node 24 CI actions.
 - Rename Python module, executable, distribution archive, local application directory and startup registry entry to Backup Desk.
