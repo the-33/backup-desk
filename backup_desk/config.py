@@ -4,9 +4,28 @@ from dataclasses import dataclass, asdict
 from pathlib import Path, PurePosixPath
 from . import platform_io as io
 
-APP = 'Backup Desk' # display name; legacy storage/launcher names remain for compatibility
-DATA = Path(os.environ.get('LOCALAPPDATA', str(Path.home()/'.local/share'))) / 'RodajeBackup'
+APP = 'Backup Desk'
+DATA = Path(os.environ.get('LOCALAPPDATA', str(Path.home()/'.local/share'))) / 'BackupDesk'
 CONFIG = DATA/'settings.json'
+LEGACY_DATA = DATA.with_name('RodajeBackup')
+META = '.backup-desk'
+LEGACY_META = '.rodaje-backup'
+RESERVED_META = frozenset((META, LEGACY_META))
+
+def metadata_dir(dest: Path) -> Path:
+    # Never choose a second lock namespace for an existing backup.
+    found = []
+    for name in (META, LEGACY_META):
+        path = dest/name
+        io.check_components(path)
+        try: st = path.stat()
+        except FileNotFoundError: continue
+        import stat
+        if not stat.S_ISDIR(st.st_mode): raise ValueError(f'Metadatos no válidos: {path}')
+        found.append(path)
+    if len(found)>1: raise ValueError('Dos directorios de metadatos: no se iniciará ninguna copia. Revisión manual necesaria.')
+    return found[0] if found else dest/META
+
 
 def atomic_json(path: Path, data):
     tmp = path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
@@ -112,13 +131,15 @@ class Profile:
         dest=Path(io.unc_path(folder))
         io.check_components(dest)
         if not dest.name.upper().endswith('_BACKUP'): raise ValueError('Selecciona la carpeta terminada en _BACKUP')
-        marker=dest/'.rodaje-backup'/'project.json'; io.check_components(marker)
+        meta=metadata_dir(dest)
+        marker=meta/'project.json'; io.check_components(marker)
         d=read_json(marker)
         if not isinstance(d,dict) or d.get('schema')!=1: raise ValueError('No se encontró un respaldo inicializado por la aplicación.')
         name=dest.name[:-7]
         p=cls(uuid.uuid4().hex,name,d['volume_id'],d['source_rel'],name,str(dest.parent)).validate()
         if p.identity!=d: raise ValueError('La carpeta no coincide con el perfil registrado en la NAS.')
-        disk=read_json(dest/'.rodaje-backup'/'disk.json',{})
+        io.check_components(meta/'disk.json')
+        disk=read_json(meta/'disk.json',{})
         if disk: p=cls(**{**asdict(p),'hardware_id':disk['hardware_id']}).validate()
         return p
 
@@ -141,19 +162,19 @@ def save_settings(profiles, start_in_tray=False):
 def set_autostart(enabled: bool):
     if not io.WINDOWS: raise OSError('Disponible en Windows')
     import winreg, subprocess
-    args=[sys.executable,'--tray'] if getattr(sys,'frozen',False) else [str(Path(sys.executable).with_name('pythonw.exe')),'-m','rodaje_backup','--tray']
+    args=[sys.executable,'--tray'] if getattr(sys,'frozen',False) else [str(Path(sys.executable).with_name('pythonw.exe')),'-m','backup_desk','--tray']
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Run',0,winreg.KEY_SET_VALUE) as k:
         if enabled:
             # In source mode module may not be importable from startup cwd; use absolute launcher.
             if not getattr(sys,'frozen',False): args=[args[0],str(Path(__file__).resolve().parent.parent/'launch.py'),'--tray']
-            winreg.SetValueEx(k,'RodajeBackup',0,winreg.REG_SZ,subprocess.list2cmdline(args))
+            winreg.SetValueEx(k,'BackupDesk',0,winreg.REG_SZ,subprocess.list2cmdline(args))
         else:
-            try: winreg.DeleteValue(k,'RodajeBackup')
+            try: winreg.DeleteValue(k,'BackupDesk')
             except FileNotFoundError: pass
 
 def autostart_enabled():
     if not io.WINDOWS: return False
     import winreg
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Run') as k: return bool(winreg.QueryValueEx(k,'RodajeBackup')[0])
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Run') as k: return bool(winreg.QueryValueEx(k,'BackupDesk')[0])
     except OSError: return False

@@ -3,14 +3,14 @@ import hashlib, os, threading, time
 from dataclasses import replace
 from pathlib import Path
 import pytest
-from rodaje_backup import engine as eng, platform_io as io
-from rodaje_backup.config import Profile, read_json, safe_relative
+from backup_desk import engine as eng, platform_io as io
+from backup_desk.config import Profile, read_json, safe_relative
 
 @pytest.fixture
 def project(tmp_path,monkeypatch):
     src=tmp_path/'SAMPLE_PROJECT'; src.mkdir(); base=tmp_path/'nas'; base.mkdir()
     root=src.anchor if io.WINDOWS else str(tmp_path)
-    p=Profile('local-test','La Espiral',io.volume_info(root)['id'],src.relative_to(root).as_posix(),src.name,str(base),5,True,root if not io.WINDOWS else '')
+    p=Profile('local-test','Sample Project',io.volume_info(root)['id'],src.relative_to(root).as_posix(),src.name,str(base),5,True,root if not io.WINDOWS else '')
     monkeypatch.setattr(eng,'BLOCK',1024); monkeypatch.setattr(eng,'FLUSH',2048)
     return src,base,p
 
@@ -118,14 +118,14 @@ def test_reject_unsafe_paths(bad):
 def test_monitor_sees_active_other_computer_without_disk(project,monkeypatch):
     src,_,p=project;put(src,'clip.mov',b'abc');writer=new(p);ready(writer)
     snapshot=read_json(writer.store.snapshot)
-    snapshot.update(phase='Copiando',host='PC-RODAJE',time=time.time(),current={'file':'next.mov','bytes':100,'total':200,'speed':20})
+    snapshot.update(phase='Copiando',host='PC-SAMPLE',time=time.time(),current={'file':'next.mov','bytes':100,'total':200,'speed':20})
     eng.atomic_json(writer.store.snapshot,snapshot)
     monkeypatch.setattr(Profile,'resolve',lambda self:None)
     events=[]
     with io.project_lock(writer.store.meta/'lock'):
         new(p,events.append).cycle()
     d=events[-1]
-    assert d['remote_active'] and not d['stale'] and d['host']=='PC-RODAJE'
+    assert d['remote_active'] and not d['stale'] and d['host']=='PC-SAMPLE'
     assert d['complete']==1 and d['current']['bytes']==100 and len(d['backups'])==1
     snapshot['time']=time.time()-eng.STATUS_TTL-10;eng.atomic_json(writer.store.snapshot,snapshot)
     new(p,events.append).cycle();assert not events[-1]['remote_active'] and events[-1]['stale']
@@ -194,7 +194,7 @@ def test_existing_file_verification_distinct_from_partial(project):
 
 def test_recent_snapshot_without_lock_is_historical(project,monkeypatch):
     src,_,p=project;put(src,'clip',b'abc');writer=new(p);ready(writer)
-    s=read_json(writer.store.snapshot);s.update(host='PC-RODAJE',phase='Verificando temporal NAS',time=time.time())
+    s=read_json(writer.store.snapshot);s.update(host='PC-SAMPLE',phase='Verificando temporal NAS',time=time.time())
     eng.atomic_json(writer.store.snapshot,s);monkeypatch.setattr(Profile,'resolve',lambda self:None)
     events=[];new(p,events.append).cycle()
     assert not events[-1]['remote_active'] and events[-1]['stale']
@@ -226,7 +226,7 @@ def test_busy_non_lock_file_is_not_remote_writer(project,monkeypatch):
 
 # Checkpoint tests instrument the actual partial data IO (not network timing).
 from contextlib import contextmanager
-from rodaje_backup.checkpoints import HEADER, HASH_SIZE, Journal
+from backup_desk.checkpoints import HEADER, HASH_SIZE, Journal
 
 
 def interrupt_copy(p,at):
@@ -366,3 +366,68 @@ def test_new_profile_setting_keeps_project_identity_and_legacy_default(project):
     chosen=replace(p,transfer_block_mib=8)
     assert chosen.identity==p.identity and chosen.to_dict()['transfer_block_mib']==8
     assert new(chosen).block==8*1024*1024
+
+
+def test_legacy_namespace_reuses_partial_and_checkpoint(project, monkeypatch):
+    src, _, p = project
+    legacy = p.destination/'.rodaje-backup'
+    legacy.mkdir(parents=True)
+    data = os.urandom(8*eng.FLUSH+33)
+    put(src,'legacy.mov',data)
+    offset=5*eng.FLUSH+eng.BLOCK
+    old=interrupt_copy(p,offset)
+    assert old.store.meta==legacy
+    part=old.store.parts/(eng.key('legacy.mov')+'.part')
+    journal=part.with_suffix('.checkpoints')
+    assert part.stat().st_size==offset and journal.exists()
+    counters=track_partial_io(monkeypatch)
+    resumed=new(p); ready(resumed)
+    assert resumed.store.meta==legacy and not (p.destination/eng.META).exists()
+    assert counters['write']==len(data)-offset
+    assert (p.destination/'legacy.mov').read_bytes()==data
+    assert not part.exists() and not journal.exists()
+
+
+def test_legacy_conflict_target_and_monitoring(project,monkeypatch):
+    src,_,p=project
+    legacy=p.destination/'.rodaje-backup';legacy.mkdir(parents=True)
+    put(src,'clip',b'old');e=new(p);ready(e)
+    put(src,'clip',b'new data');ready(e)
+    record=e.store.get('clip')
+    assert record['target'].startswith('.rodaje-backup/conflicts/')
+    assert e.store.target('clip',record).read_bytes()==b'new data'
+    assert (p.destination/'clip').read_bytes()==b'old'
+    with monkeypatch.context() as m:
+        m.setattr(io,'WINDOWS',False)
+        assert Profile.from_backup(str(p.destination)).identity==p.identity
+    other=new(p);ready(other)
+    assert other.entries[0].state=='Conflicto respaldado'
+    with io.project_lock(legacy/'lock'):
+        events=[];watcher=new(p,events.append);watcher.cycle()
+        assert events[-1]['phase']=='Esperando bloqueo de la NAS'
+    assert not (p.destination/eng.META).exists()
+
+
+def test_ambiguous_metadata_refuses_to_write(project):
+    src,_,p=project;put(src,'clip',b'data')
+    (p.destination/'.rodaje-backup').mkdir(parents=True)
+    (p.destination/eng.META).mkdir()
+    events=[];new(p,events.append).cycle()
+    assert 'Dos directorios' in events[-1]['message']
+    assert not (p.destination/'clip').exists()
+    assert not list((p.destination/eng.META).iterdir())
+    assert not list((p.destination/'.rodaje-backup').iterdir())
+
+
+def test_new_projects_use_new_metadata(project):
+    src,_,p=project;put(src,'clip',b'data');e=new(p);ready(e)
+    assert e.store.meta.name=='.backup-desk'
+    assert (e.store.meta/'project.json').exists()
+    assert not (p.destination/'.rodaje-backup').exists()
+
+
+@pytest.mark.parametrize('name',['.rodaje-backup','.backup-desk'])
+def test_both_metadata_names_reserved(project,name):
+    src,_,p=project;put(src,name+'/ignored',b'data');e=new(p);ready(e)
+    assert e.scan_errors and e.entries==[]
+    assert not (p.destination/name/'ignored').exists()

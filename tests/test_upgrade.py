@@ -2,16 +2,16 @@ from dataclasses import replace
 from pathlib import Path
 import hashlib, time, zipfile
 import pytest
-from rodaje_backup import platform_io as io, updater
-from rodaje_backup.config import Profile, atomic_json
-from rodaje_backup.engine import Engine, Entry, META
+from backup_desk import platform_io as io, updater
+from backup_desk.config import Profile, atomic_json
+from backup_desk.engine import Engine, Entry, META
 
 @pytest.fixture
 def fake_disks(tmp_path,monkeypatch):
     a=tmp_path/'A'; b=tmp_path/'B'; a.mkdir(); b.mkdir()
     for r in (a,b): (r/'SAMPLE_PROJECT').mkdir()
     disks=[{'root':str(a),'id':'1234:NTFS','hardware_id':'a'*64},{'root':str(b),'id':'5678:NTFS','hardware_id':'b'*64}]
-    p=Profile('id','rodaje','1234:NTFS','SAMPLE_PROJECT','SAMPLE_PROJECT',str(tmp_path/'nas'),hardware_id='a'*64)
+    p=Profile('id','sample','1234:NTFS','SAMPLE_PROJECT','SAMPLE_PROJECT',str(tmp_path/'nas'),hardware_id='a'*64)
     monkeypatch.setattr(io,'WINDOWS',True); monkeypatch.setattr(io,'drives',lambda:disks)
     return a,b,disks,p
 
@@ -76,7 +76,7 @@ def test_invalid_release_asset(field,value):
 def test_update_archive(tmp_path):
     z=tmp_path/'good.zip';stage=tmp_path/'stage'
     with zipfile.ZipFile(z,'w') as f:
-        f.writestr('RodajeBackup.exe',b'fake');f.writestr('_internal/lib.dll',b'fake');f.writestr('VERSION','1.2.0')
+        f.writestr('BackupDesk.exe',b'fake');f.writestr('_internal/lib.dll',b'fake');f.writestr('VERSION','1.2.0')
     updater.extract_package(z,stage,'v1.2.0')
     assert (stage/'_internal/lib.dll').exists()
     with pytest.raises(ValueError):updater.extract_package(z,tmp_path/'wrong','v1.3.0')
@@ -100,7 +100,7 @@ def test_version_parser():
 
 
 def test_installation_identity_persists(tmp_path,monkeypatch):
-    from rodaje_backup import config
+    from backup_desk import config
     monkeypatch.setattr(config,'DATA',tmp_path/'local')
     a=config.local_client_id(); assert len(a)==32 and config.local_client_id()==a
     monkeypatch.setattr(config,'DATA',tmp_path/'second')

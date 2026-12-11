@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0 — Public release preparation
+- Rename Python module, executable, distribution archive, local application directory and startup registry entry to Backup Desk.
+- Copy legacy local state once under both application locks; preserve old files and reject conflicting state.
+- Reuse the existing NAS metadata namespace for legacy backups, including locks, records, conflicts and checkpoints; use `.backup-desk` for new backups. Fail closed if both namespaces are present.
+- Align installer, updater and GitHub Actions with the new names. This transition requires manual installation from 1.3.x.
+- Replace private examples with generic documentation and fixtures; add migration/namespace regression coverage.
+
 ## 1.3.4 — Native tray badge rasterization
 - Preserve solid light and dark outline pixels at native icon sizes instead of antialiasing away the one-pixel ring.
 - Retain the original strict Qt test and extend it to the dark ring and 40 px; add independent geometry tests.

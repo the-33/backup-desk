@@ -6,8 +6,8 @@ pytest.importorskip('PySide6')
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
-from rodaje_backup import ui
-from rodaje_backup.config import Profile
+from backup_desk import ui
+from backup_desk.config import Profile
 
 
 @pytest.fixture(scope='module')

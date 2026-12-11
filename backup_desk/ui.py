@@ -8,12 +8,13 @@ from logging.handlers import RotatingFileHandler
 from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile, QFileInfo, QSettings, QRect, QSize
 from PySide6.QtGui import QIcon, QCloseEvent, QAction, QPixmap, QPainter, QColor, QPen, QPalette, QImage
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QComboBox,QSpinBox,QFileDialog,QMessageBox,QProgressBar,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QSystemTrayIcon,QMenu,QCheckBox,QPlainTextEdit,QAbstractItemView,QGroupBox,QInputDialog,QStyle,QSplitter,QScrollArea,QFileIconProvider,QStyledItemDelegate,QStyleOptionProgressBar,QSizePolicy,QStyleOptionViewItem,QWidgetAction,QFrame)
-from .config import APP, DATA, Profile, load_settings, save_settings, set_autostart, autostart_enabled, atomic_json, local_client_id
+from .config import APP, DATA, LEGACY_DATA, Profile, load_settings, save_settings, set_autostart, autostart_enabled, atomic_json, local_client_id
 from . import platform_io as io
 from .engine import Engine, DONE
 from .presentation import size, duration, nas_status, profile_status, tray_summary, tray_badge_pixels
 from .notifications import CompletionNotifications, profile_key
 from . import __version__, updater
+from .migration import migrate_local
 
 
 def dt(t): return time.strftime('%d/%m/%Y %H:%M:%S',time.localtime(t)) if t else '—'
@@ -29,7 +30,7 @@ def icon():
             _app_icon=candidate;return _app_icon
     # In source mode use the built executable's icon when available; never draw a second brand.
     if io.WINDOWS:
-        built=Path(__file__).resolve().parent.parent/'dist'/'RodajeBackup'/'RodajeBackup.exe'
+        built=Path(__file__).resolve().parent.parent/'dist'/'BackupDesk'/'BackupDesk.exe'
         if built.is_file():
             candidate=QFileIconProvider().icon(QFileInfo(str(built)))
             if not candidate.isNull():
@@ -714,12 +715,18 @@ def apply_theme(app,theme):
 
 def main():
     DATA.mkdir(parents=True,exist_ok=True)
-    log=RotatingFileHandler(DATA/'backup.log',maxBytes=2_000_000,backupCount=3,encoding='utf-8');logging.basicConfig(level=logging.INFO,handlers=[log],format='%(asctime)s %(levelname)s %(message)s')
     app=QApplication(sys.argv);app.setApplicationName(APP);app.setApplicationVersion(__version__);app.setWindowIcon(icon());app.setQuitOnLastWindowClosed(False)
     lock=QLockFile(str(DATA/'app.lock'));lock.setStaleLockTime(0)
     if not lock.tryLock(0):QMessageBox.information(None,APP,'La aplicación ya está abierta. Búscala en la bandeja del sistema.');return 0
-    try:profiles,_=load_settings()
-    except (OSError,ValueError,TypeError) as e:QMessageBox.critical(None,APP,f'No se pudo leer la configuración. No se modificarán los perfiles.\n{e}');return 1
+    legacy_lock=None
+    try:
+        if LEGACY_DATA.is_dir():
+            legacy_lock=QLockFile(str(LEGACY_DATA/'app.lock'));legacy_lock.setStaleLockTime(0)
+            if not legacy_lock.tryLock(0):raise ValueError('Cierra la versión anterior de Backup Desk antes de continuar.')
+            migrate_local(LEGACY_DATA,DATA)
+        log=RotatingFileHandler(DATA/'backup.log',maxBytes=2_000_000,backupCount=3,encoding='utf-8');logging.basicConfig(level=logging.INFO,handlers=[log],format='%(asctime)s %(levelname)s %(message)s')
+        profiles,_=load_settings()
+    except (OSError,ValueError,TypeError) as e:QMessageBox.critical(None,APP,f'No se pudo leer o migrar la configuración. No se modificarán los perfiles.\n{e}');return 1
     apply_theme(app,load_theme())
     try: app.styleHints().colorSchemeChanged.connect(lambda _:apply_theme(app,'Automático') if load_theme()=='Automático' else None)
     except AttributeError: pass
@@ -727,4 +734,5 @@ def main():
     window.save_layout()
     for w in window.workers.values():w.stop.set()
     for w in window.workers.values():w.thread.join(timeout=0.5)
+    if legacy_lock:legacy_lock.unlock()
     lock.unlock();return code

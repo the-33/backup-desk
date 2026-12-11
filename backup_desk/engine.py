@@ -7,11 +7,10 @@ from pathlib import Path
 from typing import Callable
 from . import platform_io as io
 from .checkpoints import Journal, write_all, flush
-from .config import Profile, atomic_json, read_json, safe_relative
+from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
 
 BLOCK = 4*1024*1024
 FLUSH = 64*1024*1024
-META = '.rodaje-backup'
 LOG = logging.getLogger(__name__)
 DONE = {'Verificado','Conflicto respaldado'}
 LIVE_PHASES = {'Escaneando','Preparado','Copiando','Leyendo origen','Verificando NAS','Comprobando parcial','Comprobando checkpoints','Comprobando último checkpoint NAS','Reparando bloques','Verificando temporal NAS','Verificando copia existente','Guardando temporal','Publicando copia','Registrando verificación','Abriendo origen'}
@@ -87,10 +86,15 @@ class Lease:
 
 class Store:
     def __init__(self,dest):
-        self.dest=dest; self.meta=dest/META
+        self.dest=dest; self.catalog=None; self.set_meta(dest/META)
+    def set_meta(self,meta):
+        self.meta=meta
         self.records=self.meta/'records'; self.parts=self.meta/'partials'
         self.conflicts=self.meta/'conflicts'; self.snapshot=self.meta/'status.json'
         self.catalog=None
+    def refresh_meta(self):
+        meta=metadata_dir(self.dest)
+        if meta!=self.meta: self.set_meta(meta)
     def prepare(self):
         for p in (self.dest,self.meta,self.records,self.parts,self.conflicts): ensure_dir(p)
         for p in (self.meta/'project.json',self.meta/'lock',self.snapshot):
@@ -105,7 +109,7 @@ class Store:
     def target(self,rel,record):
         t=record.get('target',rel)
         p=safe_relative(t)
-        if t.casefold()!=rel.casefold() and tuple(p.parts[:2])!=(META,'conflicts'):
+        if t.casefold()!=rel.casefold() and tuple(p.parts[:2])!=(self.meta.name,'conflicts'):
             raise ValueError('Ruta de manifiesto inválida')
         result=self.dest.joinpath(*p.parts); io.check_components(result); return result
     def fast_match(self,e,record):
@@ -221,7 +225,7 @@ class Engine:
             for name in sorted(dirs,key=str.casefold):
                 p=b/name
                 try:
-                    if name.casefold()==META.casefold(): raise OSError('Nombre reservado para metadatos de respaldo')
+                    if name.casefold() in RESERVED_META: raise OSError('Nombre reservado para metadatos de respaldo')
                     if io.is_link(p): raise OSError('Enlace/punto de reanálisis omitido')
                     allowed.append(name)
                 except OSError as ex: errors.append(f'{p.relative_to(root)}: {ex}')
@@ -233,7 +237,7 @@ class Engine:
                 self.check(); p=b/name; rel=p.relative_to(root).as_posix()
                 try:
                     safe_relative(rel)
-                    if name.casefold()==META.casefold() or io.is_link(p): raise OSError('Enlace o nombre reservado omitido')
+                    if name.casefold() in RESERVED_META or io.is_link(p): raise OSError('Enlace o nombre reservado omitido')
                     s=p.stat(follow_symlinks=False)
                     if not stat.S_ISREG(s.st_mode): raise OSError('No es archivo regular')
                     k=rel.casefold()
@@ -447,6 +451,8 @@ class Engine:
         if not self.last_snapshot and not self.last_remote:
             self.phase='Conectando con NAS'; self.message='Comprobando disponibilidad e identidad del respaldo'; self.update(force=True,shared=False)
         try:
+            if not self.store.dest.parent.is_dir(): self.idle('Esperando NAS','El directorio de red no está disponible.',remote=False); return
+            self.store.refresh_meta()
             # Read the shared physical fingerprint before taking any write action.
             disk_path=self.store.meta/'disk.json'
             io.check_components(disk_path)
@@ -513,7 +519,7 @@ class Engine:
             LOG.warning('Ciclo %s: %s',self.profile.name,ex)
             if getattr(ex,'winerror',None)==1219:
                 self.idle('Conflicto de credenciales SMB','Windows detecta credenciales incompatibles (1219). Revisa las credenciales de la NAS; se reintentará sin borrar ningún parcial.',remote=False)
-            else: self.idle('Esperando / error',str(ex))
+            else: self.idle('Esperando / error',str(ex),remote=False)
     def discover(self):
         """Independent read-only source scan while the transfer thread is busy."""
         while not self.stop.is_set() and not self.finish_file.is_set():
@@ -528,11 +534,11 @@ class Engine:
                         if self.stop.is_set() or self.finish_file.is_set(): return
                         if self.paused.is_set(): break
                         b=Path(base)
-                        dirs[:]=[d for d in dirs if d.casefold()!=META.casefold() and not io.is_link(b/d)]
+                        dirs[:]=[d for d in dirs if d.casefold() not in RESERVED_META and not io.is_link(b/d)]
                         for name in files:
                             p=b/name
                             try:
-                                if name.casefold()==META.casefold() or io.is_link(p): continue
+                                if name.casefold() in RESERVED_META or io.is_link(p): continue
                                 rel=p.relative_to(root).as_posix(); safe_relative(rel); st=p.stat(follow_symlinks=False)
                                 if stat.S_ISREG(st.st_mode): entries[rel.casefold()]=Entry(rel,st.st_size,st.st_mtime_ns)
                             except (OSError,ValueError): continue

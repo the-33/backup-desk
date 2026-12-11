@@ -1,6 +1,6 @@
 """Tray semantics without Qt or access to the NAS."""
 import pytest
-from rodaje_backup.presentation import nas_status, profile_status, tray_summary
+from backup_desk.presentation import nas_status, profile_status, tray_summary
 
 
 @pytest.mark.parametrize('snapshot,expected',[
@@ -65,7 +65,7 @@ def test_paused_and_error_priority(copying):
 @pytest.mark.parametrize('px',[16,20,24,32,40,48,64])
 def test_tray_badge_native_pixel_mask(px):
     from collections import Counter
-    from rodaje_backup.presentation import tray_badge_pixels
+    from backup_desk.presentation import tray_badge_pixels
     pixels=list(tray_badge_pixels(px))
     assert len({(x,y) for x,y,_ in pixels})==len(pixels)
     assert all(0<=x<px and 0<=y<px for x,y,_ in pixels)

@@ -25,3 +25,8 @@ layout.ini
 *.checkpoints
 
 notifications.json
+.backup-desk/
+.backup-desk-smb-probe/
+.rodaje-backup-smb-probe/
+migration-v1.json
+README_PARCHE.md

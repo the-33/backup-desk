@@ -1,17 +1,22 @@
 param([switch]$NoStartup)
 $ErrorActionPreference = 'Stop'
-if (Get-Process RodajeBackup -ErrorAction SilentlyContinue) { throw 'Cierra Backup Desk desde el menu de la bandeja antes de instalar.' }
-$root = Join-Path $env:LOCALAPPDATA 'RodajeBackup'
+if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw 'Close Backup Desk from the tray before installing.' }
+$root = Join-Path $env:LOCALAPPDATA 'BackupDesk'
+$legacyRoot = Join-Path $env:LOCALAPPDATA 'RodajeBackup'
 $dest = Join-Path $root 'App'
 $stage = Join-Path $root ('App-install-' + [guid]::NewGuid().ToString('N'))
 $old = Join-Path $root ('App-previous-' + [guid]::NewGuid().ToString('N'))
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$runValues = Get-ItemProperty -LiteralPath $run -ErrorAction SilentlyContinue
+$existing = (Test-Path $dest) -or (Test-Path (Join-Path $legacyRoot 'settings.json')) -or (Test-Path (Join-Path $legacyRoot 'App'))
+$startup = -not $NoStartup -and ((-not $existing) -or [bool]$runValues.BackupDesk -or [bool]$runValues.RodajeBackup)
 New-Item -ItemType Directory -Force $root | Out-Null
-if ((Resolve-Path $PSScriptRoot).Path -eq $dest) { throw 'Ejecuta el instalador desde la carpeta descomprimida, no desde App.' }
+if ((Resolve-Path $PSScriptRoot).Path -eq $dest) { throw 'Run this installer from the extracted release, not App.' }
 Copy-Item -LiteralPath $PSScriptRoot -Destination $stage -Recurse
-if (-not (Test-Path (Join-Path $stage 'RodajeBackup.exe'))) { throw 'Copia de instalacion incompleta.' }
+if (-not (Test-Path (Join-Path $stage 'BackupDesk.exe') -PathType Leaf) -or -not (Test-Path (Join-Path $stage '_internal') -PathType Container)) { throw 'Incomplete installation.' }
 if (Test-Path $dest) { Move-Item -LiteralPath $dest -Destination $old }
 try { Move-Item -LiteralPath $stage -Destination $dest } catch { if (Test-Path $old) { Move-Item -LiteralPath $old -Destination $dest }; throw }
-$exe = Join-Path $dest 'RodajeBackup.exe'
+$exe = Join-Path $dest 'BackupDesk.exe'
 $shell = New-Object -ComObject WScript.Shell
 $programs = [Environment]::GetFolderPath('Programs')
 $menu = Join-Path $programs 'Backup Desk.lnk'
@@ -20,14 +25,15 @@ $shortcut = $shell.CreateShortcut($menu)
 $shortcut.TargetPath = $exe
 $shortcut.WorkingDirectory = $dest
 $shortcut.Save()
-# Remove only the previous installer shortcut when it points to this installation.
 if (Test-Path -LiteralPath $legacyMenu) {
     try {
         $legacy = $shell.CreateShortcut($legacyMenu)
-        if ($legacy.TargetPath -eq $exe) { Remove-Item -LiteralPath $legacyMenu -ErrorAction Stop }
-    } catch { Write-Warning 'No se pudo retirar el acceso directo antiguo.' }
+        if ($legacy.TargetPath -eq (Join-Path $legacyRoot 'App\RodajeBackup.exe')) { Remove-Item -LiteralPath $legacyMenu -ErrorAction Stop }
+    } catch { Write-Warning 'Could not remove the legacy shortcut.' }
 }
-$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-if (-not $NoStartup) { New-Item -Path $run -Force | Out-Null; New-ItemProperty -Path $run -Name 'RodajeBackup' -Value ('"' + $exe + '" --tray') -PropertyType String -Force | Out-Null }
+New-Item -Path $run -Force | Out-Null
+if ($startup) { New-ItemProperty -Path $run -Name 'BackupDesk' -Value ('"' + $exe + '" --tray') -PropertyType String -Force | Out-Null }
+else { Remove-ItemProperty -Path $run -Name 'BackupDesk' -ErrorAction SilentlyContinue }
+Remove-ItemProperty -Path $run -Name 'RodajeBackup' -ErrorAction SilentlyContinue
 Start-Process -FilePath $exe -WorkingDirectory $dest
-Write-Host 'Backup Desk instalado. No requiere Python ni permisos de administrador.' -ForegroundColor Green
+Write-Host 'Backup Desk installed. No Python or administrator privileges required.' -ForegroundColor Green

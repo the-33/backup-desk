@@ -1,5 +1,5 @@
-from rodaje_backup.notifications import CompletionNotifications, profile_key
-from rodaje_backup.config import Profile
+from backup_desk.notifications import CompletionNotifications, profile_key
+from backup_desk.config import Profile
 from dataclasses import replace
 
 
@@ -67,7 +67,7 @@ def test_profiles_are_independent_and_reassigned_target_resets(tmp_path):
 def test_local_storage_failure_still_deduplicates(tmp_path,monkeypatch):
     store=CompletionNotifications(tmp_path/'notifications.json')
     def fail(*args): raise OSError('disk unavailable')
-    monkeypatch.setattr('rodaje_backup.notifications.atomic_json',fail)
+    monkeypatch.setattr('backup_desk.notifications.atomic_json',fail)
     d=completed(('a','a'))
     assert store.observe('p',d)
     assert not store.observe('p',d)
