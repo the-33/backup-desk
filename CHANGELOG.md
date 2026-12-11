@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.4
+
+- Automatically provision the official, Authenticode-validated Microsoft Visual C++ x64 runtime if required, without bundling its binaries or forcing a reboot.
+- Windows CLR launcher preserves the legacy `BackupDesk.exe` entry point; missing-runtime legacy updates request provisioning separately and return a startup failure for the existing rollback. Pause automatic polling until provisioning succeeds or the user retries.
+- Current updater preflights runtime before draining the active backup; graphical and ZIP installers also provision before replacing App.
+- Add Windows CI launcher/legacy rollback checks and retain the distribution source review gate. No backup engine or inventory format changes.
+
 ## 1.4.3 — Distribution provenance and system runtimes
 - Use Windows UCRT/API sets and the independently installed official Microsoft Visual C++ x64 runtime; remove local copies and check prerequisites before installation or future updates.
 - Pin and audit the official Qt wheels, record retained binaries and removed runtime files, and verify the release archive.

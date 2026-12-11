@@ -1,44 +1,46 @@
-# Backup Desk 1.4.3 — distribución y procedencia
+# Backup Desk 1.4.4 — requisitos automáticos de Windows
 
-Parche para el repositorio 1.4.2 (commit `f4b3cea`). No se modifica el motor, interfaz, perfiles, checkpoints ni esquema NAS. Aplicar sobre el checkout limpio, no sobre `%LOCALAPPDATA%`.
+Parche incremental sobre 1.4.3, aplicar en la raíz del proyecto. No modifica motor de respaldo, perfiles, inventario NAS ni checkpoints. El ejecutable de entrada sigue siendo `BackupDesk.exe`; el ejecutable PyInstaller pasa a `BackupDesk-core.exe`. El lanzador C# usa .NET Framework del propio Windows (no Visual C++). No se distribuye el runtime de Microsoft.
 
 ## Aplicar y validar
 
 ```powershell
 Set-Location C:\Projects\BackupDesk
-Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.4.3.zip" -DestinationPath . -Force
+$zip = "$HOME\Downloads\OperaGX\BackupDesk-1.4.4.zip"
+Expand-Archive -Path $zip -DestinationPath . -Force
 .\.venv\Scripts\python.exe -m pytest -q
 git add -A
 git diff --cached --stat
-git commit -m "build: externalize Windows runtimes and audit release provenance"
+git commit -m "build: provision Windows runtime automatically and bridge legacy updates"
 git push origin main
 gh run watch --exit-status
 ```
 
-Después de pasar CI:
+Tras CI correcto:
 
 ```powershell
-git tag -a v1.4.3 -m "Backup Desk 1.4.3 - Distribution provenance"
-git push origin v1.4.3
+git tag -a v1.4.4 -m "Backup Desk 1.4.4 - Automatic runtime provisioning"
+git push origin v1.4.4
 gh run watch --exit-status
-$dest = "$HOME\Downloads\OperaGX\BackupDesk-v1.4.3"
-gh release download v1.4.3 --dir $dest
-gh release view v1.4.3
+$dest = "$HOME\Downloads\OperaGX\BackupDesk-v1.4.4"
+gh release download v1.4.4 --dir $dest
 .\.venv\Scripts\python.exe tools/verify_release.py "$dest\BackupDesk-windows-x64.zip"
+foreach ($name in @('BackupDesk-Setup-windows-x64.exe','BackupDesk-windows-x64.zip')) {
+    $file = Join-Path $dest $name
+    $expected = ((Get-Content "$file.sha256" -Raw).Trim() -split '\s+')[0]
+    if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) { throw "SHA256 incorrecto: $name" }
+    Write-Host "$name`: SHA256 correcto"
+}
 ```
 
-Los workflows no suben los binarios como artifacts públicos: main/PR verifican y el tag genera el borrador directamente. El borrador 1.4.2 no se publica.
+## Comportamiento y límites de la transición
 
-## Requisito nuevo (ambos equipos, antes de publicar)
+- Instalador gráfico: después de aceptar la instalación, comprueba los DLL del sistema. Si faltan, descarga desde `https://aka.ms/vc14/vc_redist.x64.exe`, verifica firma Authenticode y editor Microsoft Corporation, solicita UAC para instalar `/install /passive /norestart` y revalida versiones. Si no está listo, no reemplaza App. El runtime es un requisito del sistema y no se desinstala con Backup Desk.
+- Actualizador 1.4.4+: prepara el requisito antes de drenar la copia actual, con enfriamiento de 24 horas tras fallo/cancelación para evitar solicitudes repetidas. El instalador explícito no tiene ese enfriamiento.
+- Actualizadores 1.4.0–1.4.2: no se pueden cambiar retroactivamente. Si falta el runtime, el lanzador inicia el script de provisión desde una carpeta local independiente de App, pausa las actualizaciones y devuelve un código de fallo rápidamente. El helper antiguo debe restaurar App dentro de su ventana de 5 s. Al completarse la provisión, se restaura la preferencia de actualización si no se ha modificado y el próximo sondeo puede reintentar. Si falla/cancela o necesita reiniciar, se deja pausada para evitar bucles, se muestra un aviso y se puede reintentar con el instalador (sin descarga manual del runtime). Si el runtime ya existe, arranca el core directamente.
+- Registros: `%LOCALAPPDATA%\BackupDesk\runtime-install.log`, `runtime-launcher.log` y `update.log`.
+- La prueba de CI de reversión usa el helper 1.4.2 original, un requisito imposible y un script de provisión simulado. No instala ni elimina runtimes del runner. No sustituye una prueba real de Windows sin el runtime; la ventana de 5 s del helper antiguo no se puede ampliar retroactivamente.
 
-Windows 10/11 x64 y Microsoft Visual C++ Redistributable x64 instalado en el sistema. El paquete no redistribuye DLL de Microsoft. Si falta o es antiguo, instalar el runtime oficial desde https://aka.ms/vc14/vc_redist.x64.exe (puede pedir elevación); Backup Desk sigue instalándose por usuario. El instalador comprueba el requisito antes de tocar App. Los actualizadores de 1.4.0–1.4.2 aún no tienen ese preflight, por lo que hay que verificarlo **antes de publicar**.
+## Publicación
 
-Extraer el ZIP binario a una carpeta temporal en cada ordenador, sin instalar la aplicación, y ejecutar en PowerShell x64 `powershell -NoProfile -ExecutionPolicy Bypass -File .\check-runtime.ps1` desde la carpeta extraída. El resultado debe ser `Microsoft Visual C++ x64 runtime ready.`. Si falla, actualizar el runtime desde Microsoft y repetir. No instalar manualmente la 1.4.3 en el primer equipo.
-
-## Revisión
-
-- El build verifica los dos wheels oficiales mediante hashes contrastados en PyPI y download.qt.io, y cada binario Qt conservado.
-- `RUNTIME-REQUIREMENTS.json` registra los DLL retirados y versiones requeridas, `WHEEL-PROVENANCE.json` registra los binarios oficiales; ambos también se incluyen en el manifiesto.
-- El archivo distribuido se audita íntegramente; CI comprueba rechazo de requisito imposible, TLS y el instalador.
-- Revisar `docs/distribution/LICENSE_COMPLIANCE.md` y `CORRESPONDING_SOURCE.md`: la correspondencia completa de fuentes/configuración upstream aún requiere evidencia adicional; no publicar automáticamente por haber pasado CI. No se ofrece certificación jurídica.
-- No se ha ejecutado PowerShell/NSIS ni el binario Windows en el entorno Linux de preparación; validar en CI.
+Conservar 1.4.2 en el primer equipo y 1.4.1 en el segundo. No reinstalar manualmente para las pruebas de autoactualización. Mantener el borrador hasta superar CI, auditoría y revisión de fuentes correspondiente a Qt/PySide y restantes componentes. La validación no constituye certificación jurídica. Una vez cerrada la revisión y publicable, probar ambas rutas automáticas, incluyendo una máquina virtual Windows desechable sin runtime para probar UAC, cancelación, reinicio requerido y preservación de la versión anterior; no desinstalar el runtime del ordenador real para simular el caso. No publicar los borradores antiguos.

@@ -2,7 +2,7 @@
 
 Backup Desk is GPL-3.0-only. This document supplements the exact per-build `SOURCE.md`, `BUILD-DEPENDENCIES.json` and `WHEEL-PROVENANCE.json`. The source commit and build scripts must remain accessible with the binary release at no additional charge. Under GPLv3 section 6(d), a third-party source server is permissible with clear directions next to the object code and equivalent access; the distributor remains responsible for availability and completeness.
 
-## Official Qt inputs for 1.4.3
+## Official Qt inputs for 1.4.4
 
 - [Qt 6.12.1 source](https://download.qt.io/official_releases/qt/6.12/6.12.1/single/qt-everywhere-src-6.12.1.tar.xz); [publisher SHA-256](https://download.qt.io/official_releases/qt/6.12/6.12.1/single/qt-everywhere-src-6.12.1.tar.xz.mirrorlist): `cedb7a6dd4aec5d1c9d03df46028a523c9a274869528a6f3041667f47d14966f`. This is the published digest, not a local download verification.
 - [PySide6 and Shiboken6 6.12.1 source](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/pyside-setup-everywhere-src-6.12.1.tar.xz)

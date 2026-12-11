@@ -3,7 +3,7 @@
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !ifndef APP_VERSION
-!define APP_VERSION "1.4.3"
+!define APP_VERSION "1.4.4"
 !endif
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BackupDesk"
 Name "Backup Desk ${APP_VERSION}"
@@ -49,25 +49,30 @@ Function .onInit
     Abort
   ${EndIf}
   !insertmacro CheckRunning
+FunctionEnd
+
+Section "Backup Desk"
+  DetailPrint "Comprobando los requisitos de Microsoft Visual C++..."
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File "..\dist\BackupDesk\check-runtime.ps1"
   File "..\dist\BackupDesk\RUNTIME-REQUIREMENTS.json"
+  File "..\dist\BackupDesk\ensure-runtime.ps1"
   ClearErrors
-  ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\check-runtime.ps1"' $0
+  ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\ensure-runtime.ps1"' $0
   IfErrors runtime_missing
   StrCmp $0 0 runtime_ready
+  StrCmp $0 3010 runtime_reboot runtime_missing
+  runtime_reboot:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Microsoft Visual C++ requiere reiniciar Windows. Reinicia y ejecuta de nuevo el instalador. Backup Desk no se ha modificado." /SD IDOK
+    Goto runtime_abort
   runtime_missing:
     IfSilent runtime_abort
-    MessageBox MB_YESNO|MB_ICONEXCLAMATION "Falta Microsoft Visual C++ Redistributable x64 o necesita una actualización. Instálalo desde Microsoft y vuelve a ejecutar este instalador. ¿Abrir la página oficial?" IDNO runtime_abort
-    ExecShell "open" "https://aka.ms/vc14/vc_redist.x64.exe"
+    MessageBox MB_OK|MB_ICONSTOP "No se pudo preparar Microsoft Visual C++ x64. La instalación anterior se conserva. Consulta runtime-install.log en la carpeta local de Backup Desk. Vuelve a ejecutar el instalador para reintentar."
   runtime_abort:
     SetErrorLevel 1
     Abort
   runtime_ready:
-FunctionEnd
-
-Section "Backup Desk"
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File "..\BackupDesk-windows-x64.zip"

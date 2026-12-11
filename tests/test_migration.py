@@ -53,7 +53,7 @@ def test_corrupt_migration_marker_fails_closed(tmp_path):
 def test_release_names_consistent():
     from backup_desk import updater, __version__
     root=Path(__file__).resolve().parents[1]
-    assert __version__=='1.4.3'
+    assert __version__=='1.4.4'
     assert updater.ASSET=='BackupDesk-windows-x64.zip'
     assert updater.ASSET in (root/'.github/workflows/windows.yml').read_text()
     assert 'BackupDesk.exe' in (root/'build.ps1').read_text()

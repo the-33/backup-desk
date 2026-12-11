@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $log = Join-Path $env:TEMP 'BackupDesk-setup.log'
 $code = 20
 try {
-    if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) {
+    if (Get-Process -Name BackupDesk,RodajeBackup,BackupDesk-core -ErrorAction SilentlyContinue) {
         $code = 10
         throw 'Cierra Backup Desk desde la bandeja del sistema antes de instalar.'
     }

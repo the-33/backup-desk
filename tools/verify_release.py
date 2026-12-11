@@ -30,7 +30,7 @@ def verify(archive):
         if {w['filename']:w['sha256'] for w in wheel['wheels']}!=WHEELS: raise ValueError('Unexpected wheel pins')
         qt={n:h for n,h in actual.items() if n.lower().startswith(('_internal/pyside6/','_internal/shiboken6/'))}
         if not qt or qt!={x['path']:x['sha256'] for x in wheel['matched_native_files']}: raise ValueError('Qt provenance mismatch')
-        for n in ('LICENSE','licenses/LGPL-3.0.txt','THIRD_PARTY_NOTICES.md','SOURCE.md','CORRESPONDING_SOURCE.md','LICENSE_COMPLIANCE.md','check-runtime.ps1','install-release.ps1','VERSION'):
+        for n in ('LICENSE','licenses/LGPL-3.0.txt','THIRD_PARTY_NOTICES.md','SOURCE.md','CORRESPONDING_SOURCE.md','LICENSE_COMPLIANCE.md','check-runtime.ps1','ensure-runtime.ps1','install-release.ps1','VERSION','BackupDesk.exe','BackupDesk-core.exe'):
             if n not in names: raise ValueError(f'Missing {n}')
         print(f'Archive verified: {len(actual)} native files, {len(qt)} Qt files, no bundled system runtime.')
 

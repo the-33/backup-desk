@@ -26,6 +26,14 @@ Run-Checked { & $python -m PyInstaller --noconfirm --clean --windowed --onedir -
 $built = Join-Path $PSScriptRoot 'dist\BackupDesk\BackupDesk.exe'
 if (-not (Test-Path $built)) { throw 'No se ha generado el ejecutable.' }
 Run-Checked { & $python tools/prune_distribution.py dist/BackupDesk }
+# The legacy updater always starts BackupDesk.exe. Build a CLR-only launcher
+# which can prepare the VC prerequisite even before the frozen Python can load.
+Move-Item -LiteralPath $built -Destination (Join-Path $PSScriptRoot 'dist/BackupDesk/BackupDesk-core.exe')
+$csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw 'Windows .NET Framework C# compiler not found' }
+Run-Checked { & $csc /nologo /target:winexe /platform:x64 /optimize+ /reference:System.Web.Extensions.dll "/out:$built" installer/RuntimeLauncher.cs }
+Copy-Item -LiteralPath 'installer/ensure-runtime.ps1' -Destination 'dist/BackupDesk/ensure-runtime.ps1'
+
 # Compare retained Qt binaries to the two exact, hash-pinned public wheels.
 $wheelAudit = Join-Path ([IO.Path]::GetTempPath()) ('BackupDesk-wheels-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $wheelAudit | Out-Null

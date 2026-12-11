@@ -96,12 +96,15 @@ def check_staged_runtime(stage):
     # have no runtime manifest and retain their bundled dependencies.
     if os.name != 'nt' or not (stage/'RUNTIME-REQUIREMENTS.json').is_file():
         return
-    script=stage/'check-runtime.ps1'
+    script=stage/'ensure-runtime.ps1'
+    provision=script.is_file()
+    # Packages from 1.4.3 had a read-only check, not automatic provisioning.
+    if not script.is_file(): script=stage/'check-runtime.ps1'
     if not script.is_file(): raise ValueError('Paquete sin comprobacion de runtime')
     powershell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
-    result=subprocess.run([str(powershell),'-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(script)],capture_output=True,timeout=30,creationflags=0x08000000)
+    result=subprocess.run([str(powershell),'-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(script)]+(['-Automatic'] if provision else []),capture_output=True,timeout=900,creationflags=0x08000000)
     if result.returncode:
-        raise ValueError('Actualiza Microsoft Visual C++ Redistributable x64 desde https://aka.ms/vc14/vc_redist.x64.exe y reintenta')
+        raise ValueError('Microsoft Visual C++ requiere reiniciar Windows' if result.returncode==3010 else 'No se pudo preparar Microsoft Visual C++ x64; se conserva esta versión. Consulta runtime-install.log y reintenta')
 
 def installed():
     return os.name=='nt' and getattr(sys,'frozen',False) and Path(sys.executable).resolve().parent== (DATA/'App').resolve()
@@ -110,7 +113,7 @@ def launch_update(work):
     if not installed(): raise ValueError('La actualización automática requiere la instalación local App')
     helper=work/'apply.ps1'; helper.write_text(APPLY,encoding='utf-8-sig')
     # No shell interpolation. Helper waits for the current process to exit before replacing binaries.
-    subprocess.Popen(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(helper),'-ParentPid',str(os.getpid()),'-Root',str(DATA),'-Work',str(work)],creationflags=0x08000000)
+    subprocess.Popen(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(helper),'-ParentPid',str(os.getpid()),'-Root',str(DATA),'-Work',str(work)],cwd=str(work),creationflags=0x08000000)
 
 APPLY=r'''param([int]$ParentPid,[string]$Root,[string]$Work)
 $ErrorActionPreference='Stop'
@@ -122,7 +125,10 @@ function Log($s) { Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) $
 try {
     $parent=Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
     if ($parent -and -not $parent.WaitForExit(120000)) { throw 'La aplicacion no ha terminado' }
-    if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw 'Otra instancia sigue abierta' }
+    # The CLR launcher exits after the Python core; allow it to finish before renaming App.
+    $deadline=(Get-Date).AddSeconds(15)
+    while ((Get-Process -Name BackupDesk -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (Get-Process -Name BackupDesk,RodajeBackup,BackupDesk-core -ErrorAction SilentlyContinue) { throw 'Otra instancia sigue abierta' }
     Move-Item -LiteralPath $dest -Destination $previous
     try {
         Move-Item -LiteralPath $stage -Destination $dest
@@ -139,7 +145,7 @@ try {
         } catch { Log "No se pudo actualizar el registro de desinstalacion: $_" }
         Log 'Actualizacion instalada; version anterior conservada'
     } catch {
-        if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw }
+        if (Get-Process -Name BackupDesk,RodajeBackup,BackupDesk-core -ErrorAction SilentlyContinue) { throw }
         if (Test-Path $dest) { Move-Item -LiteralPath $dest -Destination (Join-Path $Work 'failed-App') }
         Move-Item -LiteralPath $previous -Destination $dest
         Start-Process -FilePath (Join-Path $dest 'BackupDesk.exe') -WorkingDirectory $dest -ArgumentList '--tray'

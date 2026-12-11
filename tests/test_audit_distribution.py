@@ -74,10 +74,10 @@ def test_archive_detects_modified_native_file(tmp_path):
     native='_internal/PySide6/Qt6Core.dll';sha=hashlib.sha256(b'qt').hexdigest()
     runtime={'required_files':{n:'14.44.35211.0' for n in audit.VC_NAMES}}
     wheel={'wheels':[{'filename':n,'sha256':h} for n,h in audit.WHEELS.items()], 'matched_native_files':[{'path':native,'sha256':sha}]}
-    manifest={'external_runtime':runtime,'wheel_provenance':wheel,'native_binaries':[{'path':native,'sha256':sha}]}
+    manifest={'external_runtime':runtime,'wheel_provenance':wheel,'native_binaries':[{'path':native,'sha256':sha}]+[{'path':n,'sha256':hashlib.sha256(b'fixture').hexdigest()} for n in ('BackupDesk.exe','BackupDesk-core.exe')]}
     def make(content):
         with zipfile.ZipFile(root,'w') as z:
-            for f in ('LICENSE','licenses/LGPL-3.0.txt','THIRD_PARTY_NOTICES.md','SOURCE.md','CORRESPONDING_SOURCE.md','LICENSE_COMPLIANCE.md','check-runtime.ps1','install-release.ps1','VERSION'):z.writestr(f,'fixture')
+            for f in ('LICENSE','licenses/LGPL-3.0.txt','THIRD_PARTY_NOTICES.md','SOURCE.md','CORRESPONDING_SOURCE.md','LICENSE_COMPLIANCE.md','check-runtime.ps1','ensure-runtime.ps1','install-release.ps1','VERSION','BackupDesk.exe','BackupDesk-core.exe'):z.writestr(f,'fixture')
             for n,data in [('BUILD-DEPENDENCIES.json',manifest),('RUNTIME-REQUIREMENTS.json',runtime),('WHEEL-PROVENANCE.json',wheel)]:z.writestr(n,json.dumps(data))
             z.writestr(native,content)
     make(b'qt'); verify(root)
@@ -89,9 +89,10 @@ def test_runtime_preflight_before_install_and_update():
     from backup_desk import updater
     root=Path(__file__).resolve().parents[1]
     script=(root/'install-release.ps1').read_text()
-    assert script.index('check-runtime.ps1')<script.index('Move-Item')
+    assert script.index('ensure-runtime.ps1')<script.index('Move-Item')
     setup=(root/'installer/setup.nsi').read_text(encoding='utf-8-sig')
-    assert 'check-runtime.ps1' in setup.split('Function .onInit')[1].split('FunctionEnd')[0]
+    section=setup.split('Section "Backup Desk"')[1].split('SectionEnd')[0]
+    assert section.index('ensure-runtime.ps1')<section.index('install-payload.ps1')
     import inspect
     assert 'check_staged_runtime(stage)' in inspect.getsource(updater.download)
     common=(root/'.github/workflows/windows-build.yml').read_text()

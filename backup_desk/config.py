@@ -162,7 +162,7 @@ def save_settings(profiles, start_in_tray=False):
 def set_autostart(enabled: bool):
     if not io.WINDOWS: raise OSError('Disponible en Windows')
     import winreg, subprocess
-    args=[sys.executable,'--tray'] if getattr(sys,'frozen',False) else [str(Path(sys.executable).with_name('pythonw.exe')),'-m','backup_desk','--tray']
+    args=[str(Path(sys.executable).with_name('BackupDesk.exe')),'--tray'] if getattr(sys,'frozen',False) else [str(Path(sys.executable).with_name('pythonw.exe')),'-m','backup_desk','--tray']
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Run',0,winreg.KEY_SET_VALUE) as k:
         if enabled:
             # In source mode module may not be importable from startup cwd; use absolute launcher.

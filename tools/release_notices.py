@@ -125,7 +125,7 @@ def collect(output: Path, repo: str, commit: str, upstream_notices=False) -> Non
               'WHEEL-PROVENANCE.json identifies the exact SHA-256 pinned official Windows x64 wheels and every retained Qt native file.',
               'Windows 10/11 x64 system UCRT and a sufficiently recent Microsoft Visual C++ x64 runtime are required. No copies of these DLLs are distributed. See RUNTIME-REQUIREMENTS.json for the minimum per-file versions.',
               'Official Microsoft runtime download: https://aka.ms/vc14/vc_redist.x64.exe',
-              'Before upgrading from 1.4.0–1.4.2, install/update the official runtime if needed; those updaters cannot preflight this prerequisite.',
+              'The setup and current updater download the signed official runtime only if required. The Windows CLR launcher also supports legacy updaters: when the runtime is missing, it requests prerequisite installation separately and returns a startup failure so the old updater can roll back and retry. A UAC prompt or restart may be required. No forced restart.',
               '']
     (output / 'SOURCE.md').write_text('\n'.join(lines), encoding='utf-8')
 

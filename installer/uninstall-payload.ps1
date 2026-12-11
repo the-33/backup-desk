@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $log = Join-Path $env:TEMP 'BackupDesk-uninstall.log'
 try {
-    if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { exit 10 }
+    if (Get-Process -Name BackupDesk,RodajeBackup,BackupDesk-core -ErrorAction SilentlyContinue) { exit 10 }
     $root = Join-Path $env:LOCALAPPDATA 'BackupDesk'
     $app = Join-Path $root 'App'
     # Never follow a redirected installation root or app directory.
