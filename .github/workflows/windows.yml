@@ -11,8 +11,8 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           architecture: x64
@@ -25,15 +25,22 @@ jobs:
       - name: Archive Windows application
         shell: pwsh
         run: |
+          foreach ($file in @('LICENSE','THIRD_PARTY_NOTICES.md','SOURCE.md','BUILD-DEPENDENCIES.json','licenses/LGPL-3.0.txt')) {
+            if (-not (Test-Path (Join-Path 'dist/BackupDesk' $file) -PathType Leaf)) { throw "Missing distribution notice: $file" }
+          }
+          Copy-Item 'dist/BackupDesk/SOURCE.md' 'BackupDesk-source-info.md'
+          Copy-Item 'dist/BackupDesk/BUILD-DEPENDENCIES.json' 'BackupDesk-build-dependencies.json'
           Compress-Archive -Path 'dist/BackupDesk/*' -DestinationPath BackupDesk-windows-x64.zip
           $hash = (Get-FileHash BackupDesk-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  BackupDesk-windows-x64.zip" | Set-Content -Encoding ascii BackupDesk-windows-x64.zip.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: BackupDesk-windows-x64
           path: |
             BackupDesk-windows-x64.zip
             BackupDesk-windows-x64.zip.sha256
+            BackupDesk-source-info.md
+            BackupDesk-build-dependencies.json
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
@@ -41,10 +48,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: BackupDesk-windows-x64
-      - name: Publish stable release
+      - name: Prepare draft release for licensing review
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" BackupDesk-windows-x64.zip BackupDesk-windows-x64.zip.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Backup Desk $GITHUB_REF_NAME"
+        run: gh release create "$GITHUB_REF_NAME" BackupDesk-windows-x64.zip BackupDesk-windows-x64.zip.sha256 BackupDesk-source-info.md BackupDesk-build-dependencies.json --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --notes "Licensed under GPL-3.0-only. See BackupDesk-source-info.md for source and build provenance. Review the distribution notices before publishing this draft." --title "Backup Desk $GITHUB_REF_NAME"

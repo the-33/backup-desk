@@ -30,3 +30,9 @@ if ($ReleaseRepository) {
     Set-Content -LiteralPath (Join-Path $PSScriptRoot 'dist\BackupDesk\release-repository.txt') -Value $ReleaseRepository -Encoding ascii
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-release.ps1') -Destination (Join-Path $PSScriptRoot 'dist\BackupDesk\install-release.ps1')
+
+# Collect exact build provenance and original license notices alongside the binary.
+$commit = $env:GITHUB_SHA
+if (-not $commit) { $commit = '' }
+if (-not $ReleaseRepository) { $ReleaseRepository = '' }
+Run-Checked { & $python tools/release_notices.py dist/BackupDesk "--repo=$ReleaseRepository" "--commit=$commit" }

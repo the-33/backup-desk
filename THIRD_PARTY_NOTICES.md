@@ -1,0 +1,21 @@
+# License and third-party notices
+
+Backup Desk's own code is licensed under GNU GPL version 3 only (SPDX: GPL-3.0-only). See LICENSE. Copyright (c) 2026 Backup Desk contributors. No warranty is provided, as described in the license.
+
+The official application is provided free of charge. The GPL permits commercial redistribution on its terms. Third-party components remain subject to their own licenses and copyright notices.
+
+- Qt and Qt for Python (PySide6 and Shiboken6): the community editions, used under their GPLv3-compatible terms; where components are LGPLv3 or permissively licensed, their original notices and rights remain applicable. See https://doc.qt.io/qtforpython-6/ and https://doc.qt.io/qt-6/licensing.html. Qt third-party notices: https://doc.qt.io/qt-6/licenses-used-in-qt.html. PySide third-party notices: https://doc.qt.io/qtforpython-6/licenses.html. Copyright belongs to The Qt Company and the respective contributors and other authors.
+- CPython: Python Software Foundation license and other licenses in the CPython distribution, https://docs.python.org/3/license.html.
+- PyInstaller: GPL-2.0-or-later with its bootloader exception, and Apache-2.0 for specified files; see https://pyinstaller.org/en/stable/license.html and the actual COPYING file for the version used. The exception permits distribution of the generated application under its own license.
+- Other bundled components (including Qt plugins, native runtime libraries and Python standard-library extensions): see their original notices, versions and source where applicable. Do not assume the application's GPL replaces these terms.
+
+The binary build contains LICENSE, licenses/, SOURCE.md and BUILD-DEPENDENCIES.json generated using its actual build environment. The GPL and LGPL texts are included. The source manifest links to the exact upstream release versions and to the application's source commit when built in GitHub Actions. A build-environment inventory is not proof of the licensing of every bundled binary.
+
+## Release maintainer checklist (before making binaries public)
+
+1. Review the exact build's SOURCE.md, native file inventory and copied notices. Check source archives are reachable at no charge and correspond to the actual wheels/binaries, including any downstream patches, source build scripts and configuration. If needed, obtain and host the missing corresponding source and instructions. Maintain equivalent source access for as long as required by the license (GPLv3 section 6(d)). The release's exact application source and build scripts must also be public.
+2. Review notices and copyright statements for every bundled component, including Qt and Qt for Python transitive components, Python extensions (e.g. OpenSSL if bundled), Microsoft runtime DLLs, and PyInstaller. Include any missing notices and verify redistribution terms; upstream links alone are not a substitute for notices required in the distribution. If a necessary license or source cannot be established, do not publish the binary.
+3. Do not restrict modification, rebuilding, reverse engineering for permitted purposes, or replacement of libraries as required by applicable licenses. Make build/install instructions available.
+4. Check the SHA-256 asset, source link and release files before publishing the draft. Remove obsolete pre-license CI artifacts before changing repository visibility. Do not publish private settings or data.
+
+This checklist is intentionally manual: a successful build or a generated manifest cannot certify legal compliance.

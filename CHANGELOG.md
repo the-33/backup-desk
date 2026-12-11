@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.4.0 — Public release preparation
+- License project code under GPL-3.0-only; include third-party notices and exact build provenance in distribution packages. Generate release drafts for manual redistribution review and use Node 24 CI actions.
 - Rename Python module, executable, distribution archive, local application directory and startup registry entry to Backup Desk.
 - Copy legacy local state once under both application locks; preserve old files and reject conflicting state.
 - Reuse the existing NAS metadata namespace for legacy backups, including locks, records, conflicts and checkpoints; use `.backup-desk` for new backups. Fail closed if both namespaces are present.

@@ -17,6 +17,10 @@ Backup Desk monitors a folder on a local or removable drive, backs up stable fil
 
 The application interface is currently in Spanish. This documentation and the release/build instructions use English.
 
+## License
+
+Backup Desk is free and open-source software licensed under [GNU GPL v3.0 only](LICENSE). Official builds are free of charge. Redistribution, including commercial redistribution, must comply with the GPL. Third-party components keep their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Install on Windows
 
 ### From a release (recommended)
@@ -131,6 +135,6 @@ Also verify:
 
 The local configuration and logs are under `%LOCALAPPDATA%\BackupDesk`. Never commit settings, credentials, personal paths, media, NAS metadata or generated binaries. Keep public examples generic and audit the Git history before making it public.
 
-Version numbers live in `backup_desk/__init__.py`. `.github/workflows/windows.yml` builds Windows x64 on pushes to `main`, pull requests and stable SemVer tags. Pushing a tag matching the source version (e.g. `v1.4.0`) publishes `BackupDesk-windows-x64.zip` and `BackupDesk-windows-x64.zip.sha256` after successful tests/build. The CI package embeds its public repository name. Source-built installations can be configured through **Configurar actualizaciones** with the trusted `owner/repository` name. Migrated update settings retain their previous value, so enable or configure them manually if needed.
+Version numbers live in `backup_desk/__init__.py`. `.github/workflows/windows.yml` builds Windows x64 on pushes to `main`, pull requests and stable SemVer tags. Pushing a tag matching the source version (e.g. `v1.4.0`) creates a draft release containing `BackupDesk-windows-x64.zip` and `BackupDesk-windows-x64.zip.sha256` after successful tests/build. Review the bundled source manifest and third-party notices according to the maintainer checklist before publishing the draft. The CI package embeds its public repository name. Source-built installations can be configured through **Configurar actualizaciones** with the trusted `owner/repository` name. Migrated update settings retain their previous value, so enable or configure them manually if needed.
 
 The updater checks public stable releases, verifies the GitHub asset digest and expected package layout/version, stages locally, drains the current file including verification, and swaps the installed application after exit. A failed immediate start triggers an attempted rollback. Previous binaries and update logs remain local; this is not a substitute for code signing or a guarantee against every startup failure. Releases of private repositories are not supported by this updater.
