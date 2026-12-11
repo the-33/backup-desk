@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.1 — Installer lifecycle and first automatic update trial
+- Detect running Backup Desk before graphical setup; request normal tray exit, never force termination.
+- Separate payload installation from optional launch on the Finish page; silent setup never launches.
+- Localize installer errors and offer direct access to failure logs.
+- Register a per-user uninstaller; remove only installed App, startup entry and shortcut, preserve local state and NAS data.
+- Exercise fresh installation, reinstall and uninstall in Windows CI. Preserve the ZIP asset and update protocol.
+- No changes to the backup engine, shared metadata format or checkpoints.
+
 ### 1.4.0 publication refinement
 
 - Use Python 3.12 x64 explicitly in CI and pin primary build dependencies.

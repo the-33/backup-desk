@@ -111,6 +111,15 @@ try {
         Move-Item -LiteralPath $stage -Destination $dest
         $p=Start-Process -FilePath (Join-Path $dest 'BackupDesk.exe') -WorkingDirectory $dest -ArgumentList '--tray' -PassThru
         if ($p.WaitForExit(5000)) { throw "Inicio fallido: $($p.ExitCode)" }
+        # A standalone installer may have registered an uninstaller outside App.
+        # Do not create a broken uninstall entry on older ZIP-only installations.
+        try {
+            $key='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BackupDesk'
+            if ((Test-Path $key) -and (Test-Path (Join-Path $Root 'Uninstall.exe'))) {
+                $v=(Get-Content -LiteralPath (Join-Path $dest 'VERSION') -Raw).Trim()
+                Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $v
+            }
+        } catch { Log "No se pudo actualizar el registro de desinstalacion: $_" }
         Log 'Actualizacion instalada; version anterior conservada'
     } catch {
         if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw }

@@ -40,3 +40,38 @@ def test_installer_and_updater_use_identical_zip():
     assert ASSET in script and 'RequestExecutionLevel user' in script
     assert 'ExecWait' in script and 'SetErrorLevel 1' in script
     assert 'install-release.ps1' in (root/'installer/install-payload.ps1').read_text(encoding='utf-8')
+
+
+def test_wizard_owns_optional_launch():
+    root=Path(__file__).resolve().parents[1]
+    script=(root/'installer/setup.nsi').read_text(encoding='utf-8-sig')
+    payload=(root/'installer/install-payload.ps1').read_text()
+    assert '!define MUI_FINISHPAGE_RUN ' in script
+    assert '!insertmacro MUI_PAGE_FINISH' in script
+    assert '-NoLaunch\n' in payload
+    assert '-NoLaunch:$Silent' not in payload
+    assert 'Start-Process' not in payload
+
+
+def test_installer_preflight_and_uninstaller_registration():
+    root=Path(__file__).resolve().parents[1]
+    script=(root/'installer/setup.nsi').read_text(encoding='utf-8-sig')
+    check=(root/'installer/check-running.ps1').read_text()
+    assert '!insertmacro CheckRunning' in script.split('Function .onInit',1)[1].split('FunctionEnd',1)[0]
+    assert 'MB_RETRYCANCEL' in script
+    assert 'Get-Process -Name BackupDesk,RodajeBackup' in check
+    assert 'exit 10' in check and 'Stop-Process' not in check
+    assert 'WriteUninstaller' in script and 'QuietUninstallString' in script
+    assert 'HKCU' in script and 'Function un.onInit' in script
+
+
+def test_uninstall_targets_installed_app_only():
+    root=Path(__file__).resolve().parents[1]
+    script=(root/'installer/uninstall-payload.ps1').read_text()
+    assert "$app = Join-Path $root 'App'" in script
+    assert 'Remove-Item -LiteralPath $app -Recurse -Force' in script
+    assert 'Remove-Item -LiteralPath $root' not in script
+    assert 'ReparsePoint' in script
+    assert 'Stop-Process' not in script
+    assert 'settings.json' not in script
+    assert 'Remove-ItemProperty' in script

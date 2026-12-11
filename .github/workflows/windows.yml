@@ -65,6 +65,26 @@ jobs:
           if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'dist/BackupDesk/BackupDesk.exe').Hash) { throw 'Installed binary mismatch' }
           ./.venv/Scripts/python.exe tools/smoke_distribution.py $installed
           if ($LASTEXITCODE -ne 0) { throw 'Installed application smoke test failed' }
+          if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw 'Silent setup started the application' }
+          $root = Join-Path $env:LOCALAPPDATA 'BackupDesk'
+          $uninstall = Join-Path $root 'Uninstall.exe'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BackupDesk'
+          if (-not (Test-Path -LiteralPath $uninstall -PathType Leaf)) { throw 'Uninstaller missing' }
+          if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -ne $version) { throw 'Uninstall registry version mismatch' }
+          # Reinstall over the first installation, retaining independent local state.
+          $sentinel = Join-Path $root 'ci-preserve-state.txt'
+          'keep local state' | Set-Content -LiteralPath $sentinel
+          $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Reinstall exit code: $($process.ExitCode)" }
+          if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'keep local state') { throw 'Reinstall changed local state' }
+          if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw 'Silent reinstall started the application' }
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'dist/BackupDesk/BackupDesk.exe').Hash) { throw 'Reinstalled binary mismatch' }
+          # Only on this disposable CI runner, exercise the registered uninstaller.
+          $process = Start-Process -FilePath $uninstall -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Uninstall exit code: $($process.ExitCode)" }
+          if (Test-Path -LiteralPath (Join-Path $root 'App')) { throw 'Uninstall left the installed application' }
+          if (Test-Path -LiteralPath $key) { throw 'Uninstall registry entry remains' }
+          if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'keep local state') { throw 'Uninstall removed local state' }
       - uses: actions/upload-artifact@v6
         with:
           name: BackupDesk-windows-x64
