@@ -1,22 +1,20 @@
-# Backup Desk 1.4.4 — CI fix
+# Backup Desk 1.4.4 — runtime preference restoration fix
 
-Corrige CS1504 durante la compilación del lanzador .NET Framework. El archivo fuente está en `installer/RuntimeLauncher.cs`, pero se pasaba a `csc.exe` con una ruta relativa que no se resolvió correctamente. Se usa una ruta absoluta nativa, se valida el archivo antes de PyInstaller y se comprueba la generación del ejecutable.
+El CI alcanza la prueba de rollback del actualizador antiguo, pero falla al restaurar `updates.json`. La causa probable es la conversión de `$null` a cadena vacía por Windows PowerShell 5.1 al llamar a `System.IO.File.Replace`. El parche utiliza una ruta de respaldo explícita en el mismo volumen, conserva los bytes originales y no reemplaza cambios realizados por el usuario durante la provisión. Si la restauración falla, el script devuelve un error, registra el detalle y conserva los archivos de recuperación del bootstrap.
 
-El ZIP incluye el fuente C# original sin modificaciones para recuperar el archivo si faltaba. No modifica la versión, el motor, los perfiles, el actualizador ni el instalador.
+La prueba de Windows conserva las comprobaciones anteriores y añade comparación byte a byte, respeto de modificaciones del usuario y recuperación de preferencias por defecto si el archivo no existía. No instala ni desinstala componentes del sistema en CI. El fallo exacto de PowerShell queda pendiente de confirmar en Windows; no se ha debilitado la aserción original.
 
 ## Aplicación
 
 ```powershell
 Set-Location C:\Projects\BackupDesk
-Expand-Archive "$HOME\Downloads\OperaGX\BackupDesk-1.4.4-ci-fix.zip" -DestinationPath . -Force
+Expand-Archive "$HOME\Downloads\OperaGX\BackupDesk-1.4.4-runtime-fix.zip" -DestinationPath . -Force
 .\.venv\Scripts\python.exe -m pytest -q
-git add build.ps1 installer/RuntimeLauncher.cs tests/test_runtime_provision.py
+git add -A
 git diff --cached --stat
-git commit -m "fix(build): resolve absolute Windows launcher source path"
+git commit -m "fix(updater): restore legacy preferences atomically on Windows"
 git push origin main
 gh run watch --exit-status
 ```
 
-No crear el tag v1.4.4 hasta que CI termine correctamente. Si ya existe, comprobar su estado antes de modificarlo. No reinstalar ninguna aplicación.
-
-Validación local de Python; compilación C# y pruebas de Windows pendientes de CI.
+No cambia la versión 1.4.4, el motor, la interfaz ni los formatos de respaldo. Aplicar sobre el parche CI fix anterior. No generar el tag hasta que CI termine correctamente. Validación local: 137 passed, 1 skipped (Qt no disponible); Windows esperado: 149 pruebas Python, más las pruebas de integración del workflow. No se ha ejecutado Windows PowerShell en este entorno.

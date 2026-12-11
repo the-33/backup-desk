@@ -72,3 +72,14 @@ def test_launcher_compiler_uses_resolved_windows_source_path():
     invocation = next(line for line in build.splitlines() if '& $csc /nologo' in line)
     assert invocation.endswith('"/out:$built" $launcherSource }')
     assert 'Runtime launcher executable was not generated' in build
+
+
+def test_legacy_preference_restore_uses_explicit_backup_and_reports_errors():
+    script = (ROOT / 'installer/ensure-runtime.ps1').read_text()
+    assert '[IO.File]::Replace($tmp,$settings,$backup)' in script
+    assert "$backup = $tmp + '.bak'" in script
+    assert '[IO.File]::Copy($original,$tmp)' in script
+    assert '[IO.File]::Replace($tmp,$settings,$null)' not in script
+    assert '$restoreFailed = $true' in script
+    assert 'if ($Deferred -and -not $restoreFailed)' in script
+    assert '[IO.File]::ReadAllText($settings) -ceq [IO.File]::ReadAllText($paused)' in script

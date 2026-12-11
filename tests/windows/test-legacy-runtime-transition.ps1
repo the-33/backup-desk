@@ -62,9 +62,26 @@ Remove-Item -LiteralPath $PSScriptRoot -Recurse -Force -ErrorAction SilentlyCont
     '{"repo":"example/repo","enabled":true}' | Set-Content -LiteralPath (Join-Path $provision 'updates-original.json') -Encoding ascii
     Copy-Item -LiteralPath $settings -Destination (Join-Path $provision 'updates-paused.json')
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $provision 'ensure-runtime.ps1') -Deferred
-    if ($LASTEXITCODE -ne 0) { throw 'Ready prerequisite did not complete' }
+    if ($LASTEXITCODE -ne 0) {
+        Get-Content -LiteralPath (Join-Path $root 'runtime-install.log') -Tail 30
+        throw 'Ready prerequisite or preference restoration did not complete'
+    }
     $restored=Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
-    if (-not $restored.enabled -or $restored.repo -ne 'example/repo') { throw 'Automatic polling preference not restored' }
+    if (-not $restored.enabled -or $restored.repo -ne 'example/repo') {
+        Get-Content -LiteralPath (Join-Path $root 'runtime-install.log') -Tail 30
+        throw 'Automatic polling preference not restored'
+    }
+    if ((Get-FileHash -LiteralPath $settings).Hash -ne (Get-FileHash -LiteralPath (Join-Path $provision 'updates-original.json')).Hash) { throw 'Original settings bytes not restored' }
+    # User edits take precedence over the stored paused value.
+    '{"repo":"different/repo","enabled":false}' | Set-Content -LiteralPath $settings -Encoding ascii
+    $changedHash=(Get-FileHash -LiteralPath $settings).Hash
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $provision 'ensure-runtime.ps1') -Deferred
+    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $settings).Hash -ne $changedHash) { throw 'User preference was overwritten' }
+    # If the settings file was originally absent, restore the defaults by removing only our paused value.
+    Copy-Item -LiteralPath (Join-Path $provision 'updates-paused.json') -Destination $settings -Force
+    New-Item -ItemType File -Path (Join-Path $provision 'updates-was-absent') | Out-Null
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $provision 'ensure-runtime.ps1') -Deferred
+    if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $settings)) { throw 'Default preferences not restored' }
     Write-Host 'Legacy rollback, detached prerequisite request, paused polling and restoration verified without modifying the system runtime.'
 } finally {
     Start-Sleep -Milliseconds 500

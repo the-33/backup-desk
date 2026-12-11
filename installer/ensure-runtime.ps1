@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:LOCALAPPDATA 'BackupDesk'
 $log = Join-Path $root 'runtime-install.log'
 $retry = Join-Path $root 'runtime-retry-after.txt'
-$mutex = $null; $owned = $false; $temp = $null; $code = 1
+$mutex = $null; $owned = $false; $temp = $null; $code = 1; $restoreFailed = $false
 function Log([string]$Message) {
     Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) $Message" -Encoding UTF8
 }
@@ -77,13 +77,26 @@ if ($Deferred -and $code -eq 0) {
             if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'updates-was-absent')) {
                 Remove-Item -LiteralPath $settings -Force
             } else {
+                # Windows PowerShell 5.1 can coerce $null to an empty string for
+                # the .NET string parameter. Use a real same-volume backup path.
                 $tmp = Join-Path $root ('updates-restore-' + [guid]::NewGuid().ToString('N') + '.tmp')
-                [IO.File]::WriteAllText($tmp,[IO.File]::ReadAllText($original))
-                [IO.File]::Replace($tmp,$settings,$null)
+                $backup = $tmp + '.bak'
+                try {
+                    [IO.File]::Copy($original,$tmp)
+                    [IO.File]::Replace($tmp,$settings,$backup)
+                    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+                } finally {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }
             }
             Log 'Automatic update preference restored. Legacy updater can retry on its next poll.'
         }
-    } catch { Log "Failed to restore update preference: $_" }
+    } catch {
+        $restoreFailed = $true
+        $code = 1
+        Log "Failed to restore update preference: $_"
+        Write-Output "Failed to restore update preference: $_"
+    }
 }
 if ($Deferred -and $code -eq 0 -and $ApplicationRoot -and $ExpectedVersion) {
     Start-Sleep -Seconds 8
@@ -97,7 +110,7 @@ if ($Deferred -and $code -eq 0 -and $ApplicationRoot -and $ExpectedVersion) {
         }
     } catch { Log "Could not reopen installed version: $_" }
 }
-if ($Deferred -and $code -ne 0) {
+if ($Deferred -and $code -ne 0 -and $ApplicationRoot) {
     try {
         Add-Type -AssemblyName System.Windows.Forms
         $message = 'No se pudo completar el requisito de Microsoft Visual C++ de Backup Desk. La version anterior se conserva si se trata de una actualizacion. Las actualizaciones automaticas pueden estar temporalmente desactivadas para evitar reintentos continuos. Ejecuta el instalador de Backup Desk para reintentar o vuelve a activar las actualizaciones cuando el requisito este resuelto. Consulta runtime-install.log.'
@@ -105,7 +118,7 @@ if ($Deferred -and $code -ne 0) {
         [void][Windows.Forms.MessageBox]::Show($message,'Backup Desk',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Warning)
     } catch { Log "Could not display prerequisite status: $_" }
 }
-if ($Deferred) {
+if ($Deferred -and -not $restoreFailed) {
     # This directory was created by the launcher outside App; it is not the installed application.
     if ((Split-Path -Parent $PSScriptRoot) -eq $root -and (Split-Path -Leaf $PSScriptRoot) -match '^runtime-bootstrap-[0-9a-f]{32}$') {
         Set-Location -LiteralPath $root
