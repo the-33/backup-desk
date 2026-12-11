@@ -1,6 +1,10 @@
 param([switch]$SkipTests,[string]$ReleaseRepository = $env:GITHUB_REPOSITORY,[string]$PythonExecutable)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+# Legacy csc.exe expects a native Windows path, not installer/RuntimeLauncher.cs.
+$launcherSource = Join-Path $PSScriptRoot 'installer\RuntimeLauncher.cs'
+if (-not (Test-Path -LiteralPath $launcherSource -PathType Leaf)) { throw "Missing runtime launcher source: $launcherSource" }
+$launcherSource = (Resolve-Path -LiteralPath $launcherSource).ProviderPath
 function Run-Checked { param([scriptblock]$Command) & $Command; if ($LASTEXITCODE -ne 0) { throw "Comando fallido: $LASTEXITCODE" } }
 $venv = Join-Path $PSScriptRoot '.venv'
 $python = Join-Path $venv 'Scripts\python.exe'
@@ -31,7 +35,9 @@ Run-Checked { & $python tools/prune_distribution.py dist/BackupDesk }
 Move-Item -LiteralPath $built -Destination (Join-Path $PSScriptRoot 'dist/BackupDesk/BackupDesk-core.exe')
 $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw 'Windows .NET Framework C# compiler not found' }
-Run-Checked { & $csc /nologo /target:winexe /platform:x64 /optimize+ /reference:System.Web.Extensions.dll "/out:$built" installer/RuntimeLauncher.cs }
+Write-Host "Compiling runtime launcher: $launcherSource"
+Run-Checked { & $csc /nologo /target:winexe /platform:x64 /optimize+ /reference:System.Web.Extensions.dll "/out:$built" $launcherSource }
+if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw 'Runtime launcher executable was not generated' }
 Copy-Item -LiteralPath 'installer/ensure-runtime.ps1' -Destination 'dist/BackupDesk/ensure-runtime.ps1'
 
 # Compare retained Qt binaries to the two exact, hash-pinned public wheels.

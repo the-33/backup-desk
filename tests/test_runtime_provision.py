@@ -60,3 +60,15 @@ def test_legacy_launcher_independent_of_app_rename():
     assert 'WaitForExit' in launcher and 'return core.ExitCode' in launcher
     assert 'BackupDesk-core' in updater.APPLY
     assert 'AddSeconds(15)' in updater.APPLY
+
+
+def test_launcher_compiler_uses_resolved_windows_source_path():
+    build = (ROOT / 'build.ps1').read_text()
+    assert (ROOT / 'installer' / 'RuntimeLauncher.cs').is_file()
+    assert r"$launcherSource = Join-Path $PSScriptRoot 'installer\RuntimeLauncher.cs'" in build
+    assert 'Test-Path -LiteralPath $launcherSource -PathType Leaf' in build
+    assert '(Resolve-Path -LiteralPath $launcherSource).ProviderPath' in build
+    assert build.index('Missing runtime launcher source:') < build.index('-m PyInstaller')
+    invocation = next(line for line in build.splitlines() if '& $csc /nologo' in line)
+    assert invocation.endswith('"/out:$built" $launcherSource }')
+    assert 'Runtime launcher executable was not generated' in build
