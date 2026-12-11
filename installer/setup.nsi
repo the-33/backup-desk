@@ -3,7 +3,7 @@
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !ifndef APP_VERSION
-!define APP_VERSION "1.4.2"
+!define APP_VERSION "1.4.3"
 !endif
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BackupDesk"
 Name "Backup Desk ${APP_VERSION}"
@@ -49,6 +49,22 @@ Function .onInit
     Abort
   ${EndIf}
   !insertmacro CheckRunning
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File "..\dist\BackupDesk\check-runtime.ps1"
+  File "..\dist\BackupDesk\RUNTIME-REQUIREMENTS.json"
+  ClearErrors
+  ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\check-runtime.ps1"' $0
+  IfErrors runtime_missing
+  StrCmp $0 0 runtime_ready
+  runtime_missing:
+    IfSilent runtime_abort
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "Falta Microsoft Visual C++ Redistributable x64 o necesita una actualización. Instálalo desde Microsoft y vuelve a ejecutar este instalador. ¿Abrir la página oficial?" IDNO runtime_abort
+    ExecShell "open" "https://aka.ms/vc14/vc_redist.x64.exe"
+  runtime_abort:
+    SetErrorLevel 1
+    Abort
+  runtime_ready:
 FunctionEnd
 
 Section "Backup Desk"

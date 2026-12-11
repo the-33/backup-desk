@@ -1,6 +1,8 @@
 param([switch]$NoStartup,[switch]$NoLaunch)
 $ErrorActionPreference = 'Stop'
 if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw 'Close Backup Desk from the tray before installing.' }
+& (Join-Path $PSScriptRoot 'check-runtime.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Install the official Microsoft Visual C++ x64 runtime before installing Backup Desk.' }
 $root = Join-Path $env:LOCALAPPDATA 'BackupDesk'
 $legacyRoot = Join-Path $env:LOCALAPPDATA 'RodajeBackup'
 $dest = Join-Path $root 'App'

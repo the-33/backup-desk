@@ -108,6 +108,10 @@ def collect(output: Path, repo: str, commit: str, upstream_notices=False) -> Non
     report = {'repository': repo, 'commit': commit, 'python': python, 'qt': qt, 'pyside6': pyside,
               'shiboken6': shiboken6.__version__, 'pyinstaller': installer, 'upstream_source': links,
               'upstream_notices': upstream, 'python_notice_files': python_notices, 'build_environment': packages, 'native_binaries': binaries, 'openssl_runtime_files': crypto}
+    for filename, key in (('RUNTIME-REQUIREMENTS.json','external_runtime'), ('WHEEL-PROVENANCE.json','wheel_provenance')):
+        report[key] = json.loads((output/filename).read_text(encoding='utf-8'))
+    shutil.copy2(ROOT/'docs/distribution/CORRESPONDING_SOURCE.md',output/'CORRESPONDING_SOURCE.md')
+    shutil.copy2(ROOT/'docs/distribution/LICENSE_COMPLIANCE.md',output/'LICENSE_COMPLIANCE.md')
     (output / 'BUILD-DEPENDENCIES.json').write_text(json.dumps(report, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
     own = f'https://github.com/{repo}/archive/{commit}.zip' if repo and commit else 'The source checkout used for this local build.'
     lines = ['# Corresponding source and build provenance', '', 'Backup Desk (GPL-3.0-only): ' + own, '',
@@ -117,7 +121,12 @@ def collect(output: Path, repo: str, commit: str, upstream_notices=False) -> Non
     lines += ['', 'Build scripts and tests are included in the Backup Desk source checkout.',
               'BUILD-DEPENDENCIES.json lists the complete build environment (not all packages are redistributed),',
               'bundled native file hashes, and collected license file locations.',
-              'See THIRD_PARTY_NOTICES.md for additional license information and the publication checklist.', '']
+              'See THIRD_PARTY_NOTICES.md, CORRESPONDING_SOURCE.md and LICENSE_COMPLIANCE.md for notices, build instructions and remaining review.',
+              'WHEEL-PROVENANCE.json identifies the exact SHA-256 pinned official Windows x64 wheels and every retained Qt native file.',
+              'Windows 10/11 x64 system UCRT and a sufficiently recent Microsoft Visual C++ x64 runtime are required. No copies of these DLLs are distributed. See RUNTIME-REQUIREMENTS.json for the minimum per-file versions.',
+              'Official Microsoft runtime download: https://aka.ms/vc14/vc_redist.x64.exe',
+              'Before upgrading from 1.4.0–1.4.2, install/update the official runtime if needed; those updaters cannot preflight this prerequisite.',
+              '']
     (output / 'SOURCE.md').write_text('\n'.join(lines), encoding='utf-8')
 
 

@@ -1,26 +1,44 @@
-# Backup Desk 1.4.2 — Continuous queue and remote activity
+# Backup Desk 1.4.3 — distribución y procedencia
 
-Apply to the 1.4.1 source checkout. Extract this ZIP directly into the repository root. Do not reinstall the first PC: keep its installed 1.4.0 to exercise the real automatic updater. Keep the second PC on 1.4.1 to test the graphical upgrade with the application running.
+Parche para el repositorio 1.4.2 (commit `f4b3cea`). No se modifica el motor, interfaz, perfiles, checkpoints ni esquema NAS. Aplicar sobre el checkout limpio, no sobre `%LOCALAPPDATA%`.
 
-## Build and validate
+## Aplicar y validar
 
 ```powershell
 Set-Location C:\Projects\BackupDesk
-Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.4.2.zip" -DestinationPath . -Force
+Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.4.3.zip" -DestinationPath . -Force
 .\.venv\Scripts\python.exe -m pytest -q
-git status --short
-git diff --stat
+git add -A
+git diff --cached --stat
+git commit -m "build: externalize Windows runtimes and audit release provenance"
+git push origin main
+gh run watch --exit-status
 ```
 
-Review changes before staging. Commit/push, wait for the Windows workflow (including running-installer refusal, TLS, install/reinstall/uninstall). Create the annotated tag `v1.4.2` only after CI passes. The tagged workflow creates a draft; verify both package checksums and the exact binary inventory and source/notice obligations before public distribution. Do not publish v1.4.0 or v1.4.1 drafts just to test upgrades. A 1.4.0 client can update directly to 1.4.2. The ZIP/EXE are unsigned. Public repository visibility also exposes eligible Actions artifacts; review old artifacts and history before the switch.
+Después de pasar CI:
 
-## Runtime validation
+```powershell
+git tag -a v1.4.3 -m "Backup Desk 1.4.3 - Distribution provenance"
+git push origin v1.4.3
+gh run watch --exit-status
+$dest = "$HOME\Downloads\OperaGX\BackupDesk-v1.4.3"
+gh release download v1.4.3 --dir $dest
+gh release view v1.4.3
+.\.venv\Scripts\python.exe tools/verify_release.py "$dest\BackupDesk-windows-x64.zip"
+```
 
-- On the second PC, start 1.4.2 setup with 1.4.1 running. It should request normal tray exit (Retry/Cancel). Cancel should leave the old application intact. Start again, close normally, Retry, complete installation, and verify 1.4.2.
-- Attach the existing NAS profile and original volume. Keep the other PC as a monitor. Compare scan count, scan duration (`backup.log`), time to first transfer, and gaps between small files. Check several completed files' independent SHA-256 values. A scan can still be slow initially; it must not repeat after every small file.
-- The first PC remains on 1.4.0 until the reviewed 1.4.2 stable release is public. Then use the existing automatic update menu. Verify version and `%LOCALAPPDATA%\BackupDesk\update.log`; confirm the configuration and profile persist. An installation originally made from ZIP may still need the graphical setup to register the uninstaller.
-- Repeat on both 1.4.2 clients with a synthetic isolated test profile before deliberate simultaneous writer or disconnect tests. Confirm remote scanning/verification is reported, remote lock release is observed, checkpoint continuation and final digest are correct. Do not force-unlock or delete partials; do not move a drive while it is in use.
+Los workflows no suben los binarios como artifacts públicos: main/PR verifican y el tag genera el borrador directamente. El borrador 1.4.2 no se publica.
 
-## Scope and limitations
+## Requisito nuevo (ambos equipos, antes de publicar)
 
-This version focuses on the engine, discovery, telemetry and packaging. It retains the existing shared metadata namespace, manifests, checkpoint format, lock and non-overwriting publication. It adds `activity.json` as best-effort compact telemetry only. Older 1.4.x clients ignore it and still read `status.json`. Full NAS reconciliation is still periodic and may be slow over high-latency SMB; it is no longer forced after each 15-second processing window. Local discovery uses metadata; a complete SHA-256 audit is still necessary to detect changes with identical metadata. Windows device events, real SMB performance, graphical installer/automatic updates, and exact new binary licensing have to be validated on Windows. The next iteration will cover the remaining historical speed/ETA and full folder tree/inventory UI changes.
+Windows 10/11 x64 y Microsoft Visual C++ Redistributable x64 instalado en el sistema. El paquete no redistribuye DLL de Microsoft. Si falta o es antiguo, instalar el runtime oficial desde https://aka.ms/vc14/vc_redist.x64.exe (puede pedir elevación); Backup Desk sigue instalándose por usuario. El instalador comprueba el requisito antes de tocar App. Los actualizadores de 1.4.0–1.4.2 aún no tienen ese preflight, por lo que hay que verificarlo **antes de publicar**.
+
+Extraer el ZIP binario a una carpeta temporal en cada ordenador, sin instalar la aplicación, y ejecutar en PowerShell x64 `powershell -NoProfile -ExecutionPolicy Bypass -File .\check-runtime.ps1` desde la carpeta extraída. El resultado debe ser `Microsoft Visual C++ x64 runtime ready.`. Si falla, actualizar el runtime desde Microsoft y repetir. No instalar manualmente la 1.4.3 en el primer equipo.
+
+## Revisión
+
+- El build verifica los dos wheels oficiales mediante hashes contrastados en PyPI y download.qt.io, y cada binario Qt conservado.
+- `RUNTIME-REQUIREMENTS.json` registra los DLL retirados y versiones requeridas, `WHEEL-PROVENANCE.json` registra los binarios oficiales; ambos también se incluyen en el manifiesto.
+- El archivo distribuido se audita íntegramente; CI comprueba rechazo de requisito imposible, TLS y el instalador.
+- Revisar `docs/distribution/LICENSE_COMPLIANCE.md` y `CORRESPONDING_SOURCE.md`: la correspondencia completa de fuentes/configuración upstream aún requiere evidencia adicional; no publicar automáticamente por haber pasado CI. No se ofrece certificación jurídica.
+- No se ha ejecutado PowerShell/NSIS ni el binario Windows en el entorno Linux de preparación; validar en CI.

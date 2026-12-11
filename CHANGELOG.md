@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.3 — Distribution provenance and system runtimes
+- Use Windows UCRT/API sets and the independently installed official Microsoft Visual C++ x64 runtime; remove local copies and check prerequisites before installation or future updates.
+- Pin and audit the official Qt wheels, record retained binaries and removed runtime files, and verify the release archive.
+- Document corresponding source and review requirements; create drafts without public CI binary artifacts.
+- No changes to backup engine, profiles, checkpoints, shared inventory or UI.
+
 ## 1.4.2 — Continuous queue and remote activity
 - Drain the pending queue without the former 15-second rescan deadline; merge complete local discoveries between files.
 - Read each existing manifest once per reconciliation and group read-only destination metadata by directory. Preserve full write-time checks, SHA-256 verification, checkpoints and exclusive locking.

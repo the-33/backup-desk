@@ -87,9 +87,21 @@ def download(release):
                 if n>release['size']: raise ValueError('Descarga excede tamaño esperado')
                 h.update(b); f.write(b)
         if n!=release['size'] or h.hexdigest()!=release['sha']: raise ValueError('SHA-256 o tamaño incorrecto')
-        extract_package(archive,stage,release['tag']); archive.unlink(); return work
+        extract_package(archive,stage,release['tag']); check_staged_runtime(stage); archive.unlink(); return work
     except BaseException:
         shutil.rmtree(work,ignore_errors=True); raise
+
+def check_staged_runtime(stage):
+    # Check before asking the current application to drain/exit. Older packages
+    # have no runtime manifest and retain their bundled dependencies.
+    if os.name != 'nt' or not (stage/'RUNTIME-REQUIREMENTS.json').is_file():
+        return
+    script=stage/'check-runtime.ps1'
+    if not script.is_file(): raise ValueError('Paquete sin comprobacion de runtime')
+    powershell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    result=subprocess.run([str(powershell),'-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(script)],capture_output=True,timeout=30,creationflags=0x08000000)
+    if result.returncode:
+        raise ValueError('Actualiza Microsoft Visual C++ Redistributable x64 desde https://aka.ms/vc14/vc_redist.x64.exe y reintenta')
 
 def installed():
     return os.name=='nt' and getattr(sys,'frozen',False) and Path(sys.executable).resolve().parent== (DATA/'App').resolve()

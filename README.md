@@ -19,13 +19,15 @@ The application interface is currently in Spanish. This documentation and the re
 
 ## License
 
-Backup Desk is free and open-source software licensed under [GNU GPL v3.0 only](LICENSE). Official builds are free of charge. Redistribution, including commercial redistribution, must comply with the GPL. Third-party components keep their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Backup Desk is free and open-source software licensed under [GNU GPL v3.0 only](LICENSE). Official builds are free of charge. Redistribution, including commercial redistribution, must comply with the GPL. Third-party components keep their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [distribution review](docs/distribution/LICENSE_COMPLIANCE.md).
 
 ## Install on Windows
 
 ### From a release (recommended)
 
-Download **`BackupDesk-Setup-windows-x64.exe`** from Releases (not Source code), then open the graphical installer. It contains the same binary payload as the ZIP and installs per user without Python or administrator privileges. The graphical installer detects a running Backup Desk before installation and asks you to exit it normally from the tray; it never terminates an active backup forcibly. The installer uses the same migration-safe installation script as the ZIP. Choose whether to launch Backup Desk on the Finish page. Silent setup (`/S`) installs without launching the application. Since v1.4.1, the graphical setup registers a per-user uninstaller in Windows Settings. Uninstallation removes the installed App, startup entry and Start menu shortcut, but retains local profiles, preferences, logs, migration data, and previous installation copies. It never accesses source drives or NAS backups. A ZIP-only installation or a 1.4.0 installation upgraded automatically may not have an uninstaller registered until the graphical setup has been run. Neither installation nor removal requires deleting backup data on the NAS.
+**Prerequisite since 1.4.3:** Windows 10/11 x64 and a sufficiently recent [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) installed separately. Setup checks the system DLL versions and directs you to Microsoft if needed; it does not install the runtime itself. Installing Microsoft's runtime may require administrator privileges. Backup Desk itself remains per-user. Before upgrading from 1.4.0–1.4.2, make sure the official runtime is installed/up to date; those older updaters cannot check this prerequisite. See the release's `RUNTIME-REQUIREMENTS.json` for minimum versions.
+
+Download **`BackupDesk-Setup-windows-x64.exe`** from Releases (not Source code), then open the graphical installer. It contains the same binary payload as the ZIP and installs per user without Python or administrator privileges once the prerequisite runtime is installed. The graphical installer detects a running Backup Desk before installation and asks you to exit it normally from the tray; it never terminates an active backup forcibly. The installer uses the same migration-safe installation script as the ZIP. Choose whether to launch Backup Desk on the Finish page. Silent setup (`/S`) installs without launching the application. Since v1.4.1, the graphical setup registers a per-user uninstaller in Windows Settings. Uninstallation removes the installed App, startup entry and Start menu shortcut, but retains local profiles, preferences, logs, migration data, and previous installation copies. It never accesses source drives or NAS backups. A ZIP-only installation or a 1.4.0 installation upgraded automatically may not have an uninstaller registered until the graphical setup has been run. Neither installation nor removal requires deleting backup data on the NAS.
 
 Alternatively, download `BackupDesk-windows-x64.zip` and its `.sha256` file from the project's GitHub Releases page. Extract the complete ZIP, then run in PowerShell from the extracted directory:
 
@@ -42,7 +44,7 @@ Get-Content .\BackupDesk-windows-x64.zip.sha256
 
 Compare the two SHA-256 values (case insensitive). The checksum detects corruption; it is not a digital signature. Only download releases from a repository you trust. The executable is currently unsigned and Windows may display a warning.
 
-The installer requires neither Python nor administrator privileges. It installs to `%LOCALAPPDATA%\BackupDesk\App`, creates a Start menu shortcut and enables startup in the tray for a new installation. Use `-NoStartup` to disable startup or change it in the application. An existing installation's startup preference is retained unless `-NoStartup` is specified. The extracted package can also be run portably; automatic updates require the installed `App` location.
+The Backup Desk installer requires neither Python nor administrator privileges once the prerequisite runtime is installed. It installs to `%LOCALAPPDATA%\BackupDesk\App`, creates a Start menu shortcut and enables startup in the tray for a new installation. Use `-NoStartup` to disable startup or change it in the application. An existing installation's startup preference is retained unless `-NoStartup` is specified. The extracted package can also be run portably; automatic updates require the installed `App` location.
 
 ### From source
 

@@ -3,6 +3,7 @@ def run():
     import hashlib
     import ssl
     import sys
+    import os
     from PySide6.QtCore import QTimer
     from PySide6.QtGui import QImage
     from PySide6.QtWidgets import QApplication, QLabel
@@ -15,6 +16,11 @@ def run():
         assert 'schannel' in QSslSocket.availableBackends()
         assert QSslSocket.setActiveBackend('schannel') or QSslSocket.activeBackend()=='schannel'
         assert QSslSocket.supportsSsl()
+    if os.environ.get('BACKUP_DESK_TEST_HTTPS') == '1':
+        import urllib.request
+        req=urllib.request.Request('https://api.github.com/',headers={'User-Agent':'BackupDesk-distribution-test'})
+        with urllib.request.urlopen(req,timeout=20) as response:
+            assert response.status == 200 and response.read(64)
     network = QNetworkAccessManager(app)
     assert network is not None
     assert not icon().isNull()

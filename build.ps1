@@ -26,6 +26,14 @@ Run-Checked { & $python -m PyInstaller --noconfirm --clean --windowed --onedir -
 $built = Join-Path $PSScriptRoot 'dist\BackupDesk\BackupDesk.exe'
 if (-not (Test-Path $built)) { throw 'No se ha generado el ejecutable.' }
 Run-Checked { & $python tools/prune_distribution.py dist/BackupDesk }
+# Compare retained Qt binaries to the two exact, hash-pinned public wheels.
+$wheelAudit = Join-Path ([IO.Path]::GetTempPath()) ('BackupDesk-wheels-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $wheelAudit | Out-Null
+try {
+    Run-Checked { & $python -m pip download --index-url https://pypi.org/simple --only-binary=:all: --no-deps --dest $wheelAudit PySide6-Essentials==6.12.1 shiboken6==6.12.1 }
+    Run-Checked { & $python tools/audit_distribution.py dist/BackupDesk $wheelAudit }
+} finally { Remove-Item -LiteralPath $wheelAudit -Recurse -Force }
+Run-Checked { & (Join-Path $PSScriptRoot 'dist/BackupDesk/check-runtime.ps1') }
 Write-Host "Aplicacion generada: $built" -ForegroundColor Green
 Write-Host 'Puedes copiar la carpeta dist\BackupDesk completa a otro ordenador sin instalar Python en el.'
 

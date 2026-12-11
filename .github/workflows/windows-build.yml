@@ -1,0 +1,127 @@
+name: Build Windows payload
+on:
+  workflow_call:
+    inputs:
+      draft:
+        required: true
+        type: boolean
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Validate tag and build
+        shell: pwsh
+        run: |
+          $version = python -c "from backup_desk import __version__; print(__version__)"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Tag/version mismatch' }
+          $python = & python -c "import sys; print(sys.executable)"
+          if ($LASTEXITCODE -ne 0 -or @($python).Count -ne 1 -or -not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Could not resolve a single Python executable' }
+          Write-Host "Using Python: $python"
+          $env:BACKUP_DESK_TEST_HTTPS = '1'
+          ./build.ps1 -ReleaseRepository $env:GITHUB_REPOSITORY -PythonExecutable $python
+      - name: Check runtime prerequisite rejection
+        shell: pwsh
+        run: |
+          $req = Get-Content 'dist/BackupDesk/RUNTIME-REQUIREMENTS.json' -Raw | ConvertFrom-Json
+          $req.required_files.'msvcp140.dll' = '14.9999.9999.9999'
+          $impossible = Join-Path $env:RUNNER_TEMP 'BackupDesk-impossible-runtime.json'
+          $req | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $impossible -Encoding utf8
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'dist/BackupDesk/check-runtime.ps1' -RequirementsPath $impossible
+          if ($LASTEXITCODE -ne 1) { throw 'Impossible runtime requirement was not rejected' }
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'dist/BackupDesk/check-runtime.ps1'
+          if ($LASTEXITCODE -ne 0) { throw 'Installed system runtime failed check' }
+      - name: Prepare installer compiler and notices
+        shell: pwsh
+        run: |
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path $nsis)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+          }
+          $version = python -c "from backup_desk import __version__; print(__version__)"
+          ./installer/build-setup.ps1 -Version $version -PrepareOnly
+      - name: Archive Windows application
+        shell: pwsh
+        run: |
+          foreach ($file in @('LICENSE','THIRD_PARTY_NOTICES.md','SOURCE.md','BUILD-DEPENDENCIES.json','licenses/LGPL-3.0.txt','licenses/upstream/NOTICE-SOURCES.json','licenses/NSIS/SOURCE.txt','RUNTIME-REQUIREMENTS.json','WHEEL-PROVENANCE.json','CORRESPONDING_SOURCE.md','LICENSE_COMPLIANCE.md','check-runtime.ps1')) {
+            if (-not (Test-Path (Join-Path 'dist/BackupDesk' $file) -PathType Leaf)) { throw "Missing distribution notice: $file" }
+          }
+          Copy-Item 'dist/BackupDesk/SOURCE.md' 'BackupDesk-source-info.md'
+          Copy-Item 'dist/BackupDesk/BUILD-DEPENDENCIES.json' 'BackupDesk-build-dependencies.json'
+          Compress-Archive -Path 'dist/BackupDesk/*' -DestinationPath BackupDesk-windows-x64.zip
+          ./.venv/Scripts/python.exe tools/verify_release.py BackupDesk-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Release archive audit failed' }
+          $hash = (Get-FileHash BackupDesk-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  BackupDesk-windows-x64.zip" | Set-Content -Encoding ascii BackupDesk-windows-x64.zip.sha256
+      - name: Build and verify standalone Windows installer
+        shell: pwsh
+        run: |
+          $version = python -c "from backup_desk import __version__; print(__version__)"
+          ./installer/build-setup.ps1 -Version $version
+          $setup = (Resolve-Path 'BackupDesk-Setup-windows-x64.exe').Path
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          "$hash  BackupDesk-Setup-windows-x64.exe" | Set-Content -Encoding ascii 'BackupDesk-Setup-windows-x64.exe.sha256'
+          # Fresh disposable runner: install the exact standalone release silently.
+          $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            Get-Content (Join-Path $env:TEMP 'BackupDesk-setup.log') -ErrorAction SilentlyContinue
+            throw "Installer exit code: $($process.ExitCode)"
+          }
+          $installed = Join-Path $env:LOCALAPPDATA 'BackupDesk/App/BackupDesk.exe'
+          if (-not (Test-Path $installed)) { throw 'Installer did not install BackupDesk.exe' }
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'dist/BackupDesk/BackupDesk.exe').Hash) { throw 'Installed binary mismatch' }
+          ./.venv/Scripts/python.exe tools/smoke_distribution.py $installed
+          if ($LASTEXITCODE -ne 0) { throw 'Installed application smoke test failed' }
+          if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw 'Silent setup started the application' }
+          $root = Join-Path $env:LOCALAPPDATA 'BackupDesk'
+          $uninstall = Join-Path $root 'Uninstall.exe'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BackupDesk'
+          if (-not (Test-Path -LiteralPath $uninstall -PathType Leaf)) { throw 'Uninstaller missing' }
+          if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -ne $version) { throw 'Uninstall registry version mismatch' }
+          # The installed GUI must stay alive if silent setup detects it.
+          # Disposable runner, no real backup profiles. Only this process is stopped.
+          $before = (Get-FileHash $installed).Hash
+          $running = Start-Process -FilePath $installed -ArgumentList '--tray' -PassThru
+          try {
+            Start-Sleep -Seconds 3
+            $running.Refresh()
+            if ($running.HasExited) { throw 'Installed GUI exited before running-installer test' }
+            $busySetup = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+            if ($busySetup.ExitCode -eq 0) { throw 'Silent setup did not reject running application' }
+            $running.Refresh()
+            if ($running.HasExited) { throw 'Setup terminated the running application' }
+            if ((Get-FileHash $installed).Hash -ne $before) { throw 'Busy setup changed the installed binary' }
+          } finally {
+            $running.Refresh()
+            if (-not $running.HasExited) { Stop-Process -Id $running.Id -Force; $running.WaitForExit() }
+          }
+          # Reinstall over the first installation, retaining independent local state.
+          $sentinel = Join-Path $root 'ci-preserve-state.txt'
+          'keep local state' | Set-Content -LiteralPath $sentinel
+          $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Reinstall exit code: $($process.ExitCode)" }
+          if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'keep local state') { throw 'Reinstall changed local state' }
+          if (Get-Process -Name BackupDesk,RodajeBackup -ErrorAction SilentlyContinue) { throw 'Silent reinstall started the application' }
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'dist/BackupDesk/BackupDesk.exe').Hash) { throw 'Reinstalled binary mismatch' }
+          # Only on this disposable CI runner, exercise the registered uninstaller.
+          $process = Start-Process -FilePath $uninstall -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Uninstall exit code: $($process.ExitCode)" }
+          if (Test-Path -LiteralPath (Join-Path $root 'App')) { throw 'Uninstall left the installed application' }
+          if (Test-Path -LiteralPath $key) { throw 'Uninstall registry entry remains' }
+          if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'keep local state') { throw 'Uninstall removed local state' }
+      - name: Prepare private draft release for licensing review
+        if: inputs.draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Draft builds require a tag' }
+          gh release create $env:GITHUB_REF_NAME BackupDesk-windows-x64.zip BackupDesk-windows-x64.zip.sha256 BackupDesk-Setup-windows-x64.exe BackupDesk-Setup-windows-x64.exe.sha256 BackupDesk-source-info.md BackupDesk-build-dependencies.json --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes --notes-file BackupDesk-source-info.md --title "Backup Desk $env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }
