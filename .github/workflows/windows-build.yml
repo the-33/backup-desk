@@ -144,12 +144,20 @@ jobs:
         run: |
           ./.venv/Scripts/python.exe tools/test_update_handoff.py
           if ($LASTEXITCODE -ne 0) { throw 'New updater handoff failed' }
-      - name: Prepare private draft release for licensing review
+      - name: Download and verify corresponding Qt sources
+        if: inputs.draft
+        shell: pwsh
+        run: |
+          ./.venv/Scripts/python.exe tools/qt_release_sources.py prepare --manifest BackupDesk-build-dependencies.json --output qt-release-sources
+          if ($LASTEXITCODE -ne 0) { throw 'Qt source verification failed' }
+      - name: Prepare draft release for licensing review
         if: inputs.draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Draft builds require a tag' }
-          gh release create $env:GITHUB_REF_NAME BackupDesk-windows-x64.zip BackupDesk-windows-x64.zip.sha256 BackupDesk-Setup-windows-x64.exe BackupDesk-Setup-windows-x64.exe.sha256 BackupDesk-source-info.md BackupDesk-build-dependencies.json --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes --notes-file BackupDesk-source-info.md --title "Backup Desk $env:GITHUB_REF_NAME"
+          $sourceAssets = @(Get-ChildItem -LiteralPath 'qt-release-sources' -File -Filter '*.tar.xz' | ForEach-Object { $_.FullName })
+          if ($sourceAssets.Count -ne 2) { throw 'Expected two verified Qt source archives' }
+          gh release create $env:GITHUB_REF_NAME BackupDesk-windows-x64.zip BackupDesk-windows-x64.zip.sha256 BackupDesk-Setup-windows-x64.exe BackupDesk-Setup-windows-x64.exe.sha256 BackupDesk-source-info.md BackupDesk-build-dependencies.json @sourceAssets --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes --notes-file BackupDesk-source-info.md --title "Backup Desk $env:GITHUB_REF_NAME"
           if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }

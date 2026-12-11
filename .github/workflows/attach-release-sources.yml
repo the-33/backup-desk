@@ -1,0 +1,30 @@
+name: Attach Qt sources to existing draft
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag (e.g. v1.4.5)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  attach:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify and attach sources without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python tools/qt_release_sources.py attach --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --output "$RUNNER_TEMP/qt-release-sources"
