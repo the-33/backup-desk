@@ -7,11 +7,12 @@ from pathlib import Path
 from logging.handlers import RotatingFileHandler
 from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile, QFileInfo, QSettings, QRect, QSize
 from PySide6.QtGui import QIcon, QCloseEvent, QAction, QPixmap, QPainter, QColor, QPen, QPalette, QImage
-from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QComboBox,QSpinBox,QFileDialog,QMessageBox,QProgressBar,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QSystemTrayIcon,QMenu,QCheckBox,QPlainTextEdit,QAbstractItemView,QGroupBox,QInputDialog,QStyle,QSplitter,QScrollArea,QFileIconProvider,QStyledItemDelegate,QStyleOptionProgressBar,QSizePolicy,QStyleOptionViewItem,QWidgetAction,QFrame)
-from .config import APP, DATA, LEGACY_DATA, Profile, load_settings, save_settings, set_autostart, autostart_enabled, atomic_json, local_client_id
+from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QComboBox,QSpinBox,QFileDialog,QMessageBox,QProgressBar,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QSystemTrayIcon,QMenu,QCheckBox,QPlainTextEdit,QAbstractItemView,QGroupBox,QInputDialog,QStyle,QSplitter,QScrollArea,QFileIconProvider,QStyledItemDelegate,QStyleOptionProgressBar,QSizePolicy,QStyleOptionViewItem,QWidgetAction,QFrame,QTreeWidget,QTreeWidgetItem)
+from .config import APP, DATA, LEGACY_DATA, Profile, load_settings, save_settings, set_autostart, autostart_enabled, atomic_json, read_json, local_client_id
 from . import platform_io as io
 from .engine import Engine, DONE
-from .presentation import size, duration, nas_status, profile_status, tray_summary, tray_badge_pixels
+from .presentation import size, duration, nas_status, profile_status, tray_summary, tray_badge_pixels, rate_text, total_eta_text, folder_rows
+from .metrics import clean_metrics, inventory_only
 from .notifications import CompletionNotifications, profile_key
 from . import __version__, updater
 from .migration import migrate_local
@@ -109,6 +110,7 @@ class ProfileDialog(QDialog):
 class Bridge(QObject):
     update=Signal(str,object)
     release=Signal(object,object)
+    update_progress=Signal(str,object,object)
 
 class Worker:
     def __init__(self,p,bridge):
@@ -117,7 +119,26 @@ class Worker:
         try: client_id=local_client_id()
         except (OSError,ValueError,TypeError):
             logging.exception('Identidad local no disponible; se utilizará el nombre del equipo');client_id=''
-        self.engine=Engine(p,lambda d:bridge.update.emit(p.id,d),self.stop,self.paused,self.audit,client_id=client_id)
+        # Store only advisory local measurements, never an observer's remote rates.
+        stats_path=DATA/('statistics-'+profile_key(p)+'.json'); last_saved=0.; previous={}
+        try: previous=read_json(stats_path,{}) or {}
+        except (OSError,ValueError,TypeError): logging.warning('No se pudieron leer estadísticas locales',exc_info=True)
+        if not isinstance(previous,dict): previous={}
+        def report(d):
+            nonlocal last_saved,previous
+            bridge.update.emit(p.id,d)
+            if d.get('shared') or d.get('stale') or d.get('nas_online') is not True: return
+            rates=clean_metrics(d.get('rates'))
+            if not rates: return
+            value={'rates':rates,'estimated_seconds':d.get('estimated_seconds')}
+            now=time.monotonic()
+            if value!=previous and (now-last_saved>=5 or d.get('phase') in ('Al día','Interrumpido','Pausado')):
+                last_saved=now
+                try: atomic_json(stats_path,value); previous=value
+                except OSError: logging.warning('No se pudieron guardar estadísticas locales',exc_info=True)
+        self.engine=Engine(p,report,self.stop,self.paused,self.audit,client_id=client_id,initial_metrics=previous.get('rates'))
+        eta=previous.get('estimated_seconds')
+        if type(eta) in (float,int) and 0<=eta<365*86400: self.engine.last_estimate=eta
         self.thread=threading.Thread(target=self.engine.run,name=f'backup-{p.id[:8]}',daemon=True); self.thread.start()
 
 
@@ -168,6 +189,41 @@ def fill(w,rows):
             if match is not None:w.setCurrentCell(match,0)
         w.verticalScrollBar().setValue(v);w.horizontalScrollBar().setValue(h)
     finally:w.setUpdatesEnabled(True)
+
+
+def folder_tree():
+    tree=QTreeWidget();tree.setColumnCount(6)
+    tree.setHeaderLabels(['Carpeta','Verificado','Total','Archivos','Solo NAS','Progreso'])
+    tree.setAlternatingRowColors(True);tree.setUniformRowHeights(True)
+    tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    tree.header().setSectionsMovable(True);tree.header().setMinimumSectionSize(45)
+    for i,w in enumerate((255,110,110,90,80,150)):tree.setColumnWidth(i,w)
+    tree.setItemDelegateForColumn(5,ProgressDelegate(tree))
+    return tree
+
+
+def fill_tree(tree,groups,profile,expanded):
+    key=(profile,groups)
+    if getattr(tree,'_rows',None)==key:return
+    tree._rows=key
+    v=tree.verticalScrollBar().value(); h=tree.horizontalScrollBar().value()
+    same_profile=getattr(tree,'_profile',None)==profile
+    selected=tree.currentItem();selection=selected.data(0,Qt.ItemDataRole.UserRole) if same_profile and selected else None
+    tree._profile=profile;tree.setUpdatesEnabled(False);tree.blockSignals(True)
+    try:
+        tree.clear();items={}
+        for g in groups:
+            path=g['path'];parent=path.rsplit('/',1)[0] if '/' in path else None
+            pct=100*g['verified']/g['bytes'] if g['bytes'] else None
+            text=[path.rsplit('/',1)[-1],size(g['verified']),size(g['bytes']),f"{g['done']}/{g['files']}",str(g['nas_only']),f'{pct:.1f} %' if pct is not None else '—']
+            item=QTreeWidgetItem(items[parent] if parent in items else tree,text)
+            item.setData(0,Qt.ItemDataRole.UserRole,path);item.setToolTip(0,path)
+            item.setData(5,Qt.ItemDataRole.UserRole,pct);items[path]=item
+        for path,item in items.items():
+            item.setExpanded(path in expanded if expanded is not None else '/' not in path)
+        if selection in items:tree.setCurrentItem(items[selection])
+        if same_profile:tree.verticalScrollBar().setValue(v);tree.horizontalScrollBar().setValue(h)
+    finally:tree.blockSignals(False);tree.setUpdatesEnabled(True)
 
 def blend_color(a,b,weight):
     """Blend RGB colours without transparency, so contrast is predictable."""
@@ -297,7 +353,7 @@ class MainWindow(QMainWindow):
         self.activity=ActivityBar();self.activity.hide();summary_layout.addWidget(self.activity,0,Qt.AlignmentFlag.AlignLeft)
         summary_layout.addWidget(separator());self.paths=QLabel('');self.paths.setTextFormat(Qt.TextFormat.RichText);self.paths.setWordWrap(True);self.paths.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);summary_layout.addWidget(self.paths)
         metrics=QGroupBox('Estadísticas');cards=QGridLayout(metrics);cards.setContentsMargins(8,8,8,6);cards.setHorizontalSpacing(12);cards.setVerticalSpacing(4);self.metrics={}
-        for i,(k,t) in enumerate([('bytes','Material verificado'),('files','Archivos verificados'),('speed','Velocidad de copia'),('eta','Restante archivo'),('global_eta','Restante de copia estimado'),('nas','Estado NAS')]):
+        for i,(k,t) in enumerate([('bytes','Material verificado'),('files','Archivos verificados'),('speed','Velocidad de copia'),('verify_speed','Velocidad de verificación'),('eta','Restante fase actual'),('global_eta','Restante total estimado'),('nas','Estado NAS'),('nas_only','Solo NAS (registros)')]):
             name=plain_label(t);label=plain_label('—');emphasize(label,15);label.setWordWrap(True);cards.addWidget(name,(i//3)*2,i%3)
             if k=='nas':
                 row=QHBoxLayout();row.setContentsMargins(0,0,0,0);row.setSpacing(5);self.nas_pilot=Pilot();row.addWidget(self.nas_pilot);row.addWidget(label,1);cards.addLayout(row,(i//3)*2+1,i%3)
@@ -311,29 +367,31 @@ class MainWindow(QMainWindow):
         tl.addWidget(separator());self.current=QLabel('Sin transferencia activa');self.current.setTextFormat(Qt.TextFormat.RichText);self.current.setWordWrap(True);tl.addWidget(self.current);self.file_bar=QProgressBar();self.file_bar.setRange(0,1000);self.file_bar.setFormat('—');tl.addWidget(self.file_bar);tl.addStretch(1)
         self.transfer_split.addWidget(transfer);self.speed_graph=SpeedGraph();self.transfer_split.addWidget(self.speed_graph);self.transfer_split.setSizes([570,340]);self.transfer_split.setStretchFactor(0,2);self.transfer_split.setStretchFactor(1,1)
         self.tabs=QTabWidget();self.sections.addWidget(self.tabs);self.sections.setSizes([205,180,405]);self.sections.setStretchFactor(0,0);self.sections.setStretchFactor(1,0);self.sections.setStretchFactor(2,1)
-        overview=QWidget();ov=QVBoxLayout(overview);ov.setContentsMargins(3,3,3,3);self.groups=table(['Carpeta','Verificado','Total','Archivos','Progreso']);ov.addWidget(self.groups);self.states=QLabel('');self.states.setWordWrap(True);ov.addWidget(self.states);self.tabs.addTab(overview,'Carpetas')
-        files=QWidget();fl=QVBoxLayout(files);fl.setContentsMargins(3,3,3,3);filters=QHBoxLayout();self.search=QLineEdit();self.search.setPlaceholderText('Buscar ruta o nombre…');self.search.textChanged.connect(self.render_files);filters.addWidget(self.search,1);self.filter=QComboBox();self.filter.addItems(['Todos','Pendientes','Verificados','Conflictos','Errores']);self.filter.currentTextChanged.connect(self.render_files);filters.addWidget(self.filter);fl.addLayout(filters);self.files=table(['Archivo','Tamaño','Estado','Detalle']);fl.addWidget(self.files);self.file_note=QLabel('');fl.addWidget(self.file_note);self.tabs.addTab(files,'Archivos')
+        overview=QWidget();ov=QVBoxLayout(overview);ov.setContentsMargins(3,3,3,3);self.groups=folder_tree();ov.addWidget(self.groups);self.states=QLabel('');self.states.setWordWrap(True);ov.addWidget(self.states);self.tabs.addTab(overview,'Carpetas')
+        files=QWidget();fl=QVBoxLayout(files);fl.setContentsMargins(3,3,3,3);filters=QHBoxLayout();self.search=QLineEdit();self.search.setPlaceholderText('Buscar ruta o nombre…');self.search.textChanged.connect(self.render_files);filters.addWidget(self.search,1);self.filter=QComboBox();self.filter.addItems(['Todos','Pendientes','Verificados','Conflictos','Solo NAS','Errores']);self.filter.currentTextChanged.connect(self.render_files);filters.addWidget(self.filter);fl.addLayout(filters);self.files=table(['Archivo','Tamaño','Estado','Detalle']);fl.addWidget(self.files);self.file_note=QLabel('');fl.addWidget(self.file_note);self.tabs.addTab(files,'Archivos')
         history=QWidget();hl=QVBoxLayout(history);hl.setContentsMargins(3,3,3,3);self.history_search=QLineEdit();self.history_search.setPlaceholderText('Buscar en los archivos respaldados…');self.history_search.textChanged.connect(self.render_history);hl.addWidget(self.history_search);self.history=table(['Archivo original','Tamaño','Verificado el','Equipo','Destino / SHA-256']);self.history.setColumnWidth(2,150);self.history.setColumnWidth(4,350);hl.addWidget(self.history);self.history_note=QLabel('');self.history_note.setWordWrap(True);hl.addWidget(self.history_note);self.tabs.addTab(history,'Inventario NAS')
         self.errors=QPlainTextEdit();self.errors.setReadOnly(True);self.tabs.addTab(self.errors,'Avisos y errores')
         self.logview=QPlainTextEdit();self.logview.setReadOnly(True);self.tabs.addTab(self.logview,'Registro local');self.tabs.currentChanged.connect(self.refresh_tab)
         self.footer=plain_label();self.footer.setWordWrap(True);set_pixel_font(self.footer,11);body.addWidget(self.footer)
         self.layout_settings=QSettings(str(DATA/'layout.ini'),QSettings.Format.IniFormat)
-        self.layout_objects={'sidebar':self.main_split,'sections':self.sections,'transfer':self.transfer_split,'groups':self.groups.horizontalHeader(),'files':self.files.horizontalHeader(),'history':self.history.horizontalHeader()}
+        self.layout_objects={'sidebar':self.main_split,'sections':self.sections,'transfer':self.transfer_split,'groups_tree':self.groups.header(),'files':self.files.horizontalHeader(),'history':self.history.horizontalHeader()}
         for name,obj in self.layout_objects.items():
             saved=self.layout_settings.value(name)
             if saved is not None:obj.restoreState(saved)
         self.layout_timer=QTimer(self);self.layout_timer.setSingleShot(True);self.layout_timer.timeout.connect(self.save_layout)
         for sp in (self.main_split,self.sections,self.transfer_split):sp.splitterMoved.connect(self.schedule_layout)
-        for grid in (self.groups,self.files,self.history):grid.horizontalHeader().sectionResized.connect(self.schedule_layout);grid.horizontalHeader().sectionMoved.connect(self.schedule_layout)
+        for header in (self.groups.header(),self.files.horizontalHeader(),self.history.horizontalHeader()):header.sectionResized.connect(self.schedule_layout);header.sectionMoved.connect(self.schedule_layout)
+        self.groups.itemExpanded.connect(self.save_tree_expansion);self.groups.itemCollapsed.connect(self.save_tree_expansion)
         geom=self.layout_settings.value('geometry')
         if geom is not None:self.restoreGeometry(geom)
         self.create_tray()
         self.timer=QTimer(self);self.timer.timeout.connect(self.render);self.timer.start(100)
         self.theme=QComboBox();self.theme.addItems(['Automático','Claro','Oscuro']);self.theme.setCurrentText(load_theme());self.theme.currentTextChanged.connect(self.change_theme);sidebar.addWidget(QLabel('Apariencia'));sidebar.addWidget(self.theme)
-        b=QPushButton('Actualizaciones…');b.clicked.connect(self.update_settings);sidebar.addWidget(b)
+        b=QPushButton('Buscar actualizaciones');b.clicked.connect(self.manual_check);sidebar.addWidget(b)
+        options=QPushButton('Opciones de actualización…');options.clicked.connect(self.update_settings);sidebar.addWidget(options)
         self.update_note=QLabel('v'+__version__);self.update_note.setWordWrap(True);sidebar.addWidget(self.update_note)
-        self.update_busy=False;self.pending_update=None;self.update_draining=False;self.bridge.release.connect(self.update_result)
-        self.update_timer=QTimer(self);self.update_timer.timeout.connect(self.check_update);self.update_timer.start(15*60*1000);QTimer.singleShot(3000,self.check_update)
+        self.update_busy=False;self.pending_update=None;self.update_draining=False;self.update_manual=False;self.update_backoff=0.;self.update_dialog=None;self.update_status=None;self.update_helper=None;self.update_handoff_deadline=0.;self.bridge.release.connect(self.update_result);self.bridge.update_progress.connect(self.show_update_progress)
+        self.update_timer=QTimer(self);self.update_timer.timeout.connect(self.check_update);self.update_timer.start(updater.POLL_MS);QTimer.singleShot(3000,self.check_update)
         self.drain_timer=QTimer(self);self.drain_timer.timeout.connect(self.drain_update)
         self.accent_timer=QTimer(self);self.accent_timer.timeout.connect(self.refresh_theme);self.accent_timer.start(2000)
         self.populate()
@@ -356,10 +414,10 @@ class MainWindow(QMainWindow):
         self.tray_source=add('Abrir carpeta de origen',lambda:self.tray_command(self.open_source))
         self.tray_audit=add('Verificar respaldo mostrado…',lambda:self.tray_command(self.request_audit,show=True))
         self.tray_errors=add('Ver avisos y errores',lambda:self.tray_command(lambda:self.tabs.setCurrentIndex(3),show=True))
-        self.tray_menu.addSeparator();add('Buscar actualizaciones',self.check_update);add('Configurar actualizaciones…',lambda:(self.show_window(),self.update_settings()))
+        self.tray_menu.addSeparator();add('Buscar actualizaciones',self.manual_check);add('Opciones de actualización…',lambda:(self.show_window(),self.update_settings()))
         self.tray_menu.addSeparator();add('Salir (detener respaldos)',self.quit)
         self.tray.setContextMenu(self.tray_menu);self.tray_menu.aboutToShow.connect(self.prepare_tray_menu)
-        self.tray.activated.connect(lambda reason:self.show_window() if reason==QSystemTrayIcon.ActivationReason.Trigger else None);self.tray.show()
+        self.tray.activated.connect(self.tray_activated);self.tray.show()
     def tray_profile_choice(self):
         # Do not let a selected idle profile hide a transfer/error in another profile.
         ranks={'error':4,'active':3,'waiting':2,'paused':1,'ready':0,'unknown':-1}
@@ -376,17 +434,19 @@ class MainWindow(QMainWindow):
         phase=('Pausado' if not d and not p.automatic else data['state']) if p else 'Sin perfiles';name=p.name if p else APP
         # Native tooltip limits vary; put the most useful information first.
         tooltip=f'{name[:26]}\n{phase[:39]}\n{data["progress"]}\n{data["speed"]} · {data["eta"]}' if p else APP+' · Sin perfiles'
+        if getattr(self,'update_status',None):
+            phase,pct=self.update_status;state='active';name=APP;tooltip=f'Actualizando Backup Desk · {pct}%\n{phase}';data={**data,'frac':pct/100,'known':True,'progress':phase,'speed':'','eta':''}
         if tooltip!=self._tray_tooltip:self.tray.setToolTip(tooltip[:127]);self._tray_tooltip=tooltip
         pal=self.palette();key=(state,pilot_color(state,pal).name())
         if key!=self._tray_icon_key:self.tray.setIcon(status_icon(state,pal));self._tray_icon_key=key
         self.tray_pilot.set_state(state,phase);self.tray_profile.setText(name);self.tray_phase.setText(phase)
-        self.tray_progress.setValue(round(data['frac']*1000));self.tray_progress.setFormat(f'{data["frac"]*100:.1f} % verificado' if data['known'] else 'Sin datos')
+        self.tray_progress.setValue(round(data['frac']*1000));self.tray_progress.setFormat(f'{data["frac"]*100:.0f} % · actualización' if getattr(self,'update_status',None) else f'{data["frac"]*100:.1f} % verificado' if data['known'] else 'Sin datos')
         self.tray_detail.setText(data['progress']);self.tray_speed.setText(data['speed']);self.tray_eta.setText(data['eta'])
         active_count=sum(profile_status(self.snapshots.get(x.id,{}),not x.automatic)=='active' for x in self.profiles)
         errors_count=sum(profile_status(self.snapshots.get(x.id,{}),not x.automatic)=='error' for x in self.profiles)
         extra=f'{len(self.profiles)} perfiles · {active_count} activos · {errors_count} con avisos. Acciones sobre el perfil mostrado.' if len(self.profiles)>1 else ''
         if d.get('conflicts') or d.get('errors') or d.get('states',{}).get('Error',0):extra=('Hay avisos o conflictos en este respaldo. '+extra).strip()
-        if d.get('remote_active'):extra=('Equipo remoto: '+str(d.get('host','—'))+' · Pausa solo local. '+extra).strip()
+        if d.get('remote_active') or d.get('remote_reported'):extra=('Equipo remoto: '+str(d.get('host','—'))+(' · Pausa solo local. ' if d.get('remote_active') else ' · Actividad anunciada sin confirmar. ')+extra).strip()
         self.tray_extra.setText(extra);self.tray_extra.setVisible(bool(extra))
         if p:
             w=self.workers.get(p.id);paused=not p.automatic or bool(w and (w.paused.is_set() or w.stop.is_set()))
@@ -418,50 +478,130 @@ class MainWindow(QMainWindow):
     def save_layout(self):
         for name,obj in self.layout_objects.items():self.layout_settings.setValue(name,obj.saveState())
         self.layout_settings.setValue('geometry',self.saveGeometry());self.layout_settings.sync()
+    def save_tree_expansion(self,*_):
+        profile=getattr(self.groups,'_profile',None)
+        if not profile:return
+        stack=[self.groups.topLevelItem(i) for i in range(self.groups.topLevelItemCount())];paths=[]
+        while stack:
+            item=stack.pop()
+            if item.isExpanded():paths.append(item.data(0,Qt.ItemDataRole.UserRole))
+            stack.extend(item.child(i) for i in range(item.childCount()))
+        self.layout_settings.setValue('tree/'+profile,json.dumps(paths,ensure_ascii=False));self.schedule_layout()
+    def nas_only_records(self,d):
+        cache=getattr(self,'_nas_only_cache',None)
+        if cache is None or cache[0] is not d:
+            cache=(d,inventory_only(d));self._nas_only_cache=cache
+        return cache[1]
+    def render_groups(self,d):
+        profile=self.current_id;expanded=None
+        if profile:
+            raw=self.layout_settings.value('tree/'+profile)
+            if raw is not None:
+                try:expanded=set(json.loads(raw))
+                except (ValueError,TypeError):pass
+        fill_tree(self.groups,folder_rows(d),profile,expanded)
     def refresh_theme(self):apply_theme(QApplication.instance(),self.theme.currentText())
     def change_theme(self,theme):
         atomic_json(DATA/'theme.json',{'theme':theme});apply_theme(QApplication.instance(),theme)
     def update_settings(self):
-        if self.update_draining:return
+        if self.update_busy or self.update_draining:return
         try: d=updater.settings()
-        except (OSError,ValueError): d={'repo':'','enabled':False}
-        repo,ok=QInputDialog.getText(self,'Actualizaciones GitHub','Repositorio público (propietario/repositorio). Vacío = desactivar:',text=d['repo'])
-        if not ok:return
-        try: updater.configure(repo.strip(),bool(repo.strip()));self.check_update()
-        except (OSError,ValueError) as ex:QMessageBox.warning(self,APP,str(ex))
-    def check_update(self):
+        except (OSError,ValueError): d=updater.defaults()
+        dialog=QDialog(self);dialog.setWindowTitle('Opciones de actualización');layout=QVBoxLayout(dialog)
+        enabled=QCheckBox('Buscar e instalar actualizaciones automáticamente');enabled.setChecked(bool(d['enabled']));layout.addWidget(enabled)
+        repo=QLineEdit(d['repo']);repo.setReadOnly(updater.official_build())
+        if not updater.official_build():
+            advanced=QGroupBox('Repositorio personalizado (desarrollo)');advanced.setCheckable(True);advanced.setChecked(False);advanced_layout=QVBoxLayout(advanced);advanced_layout.addWidget(repo);repo.setVisible(False);advanced.toggled.connect(repo.setVisible);layout.addWidget(advanced)
+        else:layout.addWidget(plain_label('Canal estable oficial de Backup Desk'))
+        note=plain_label('Comprobación en segundo plano cada 3 minutos. Las versiones oficiales solo utilizan el repositorio oficial.');note.setWordWrap(True);layout.addWidget(note)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        try: updater.configure(repo.text().strip(),enabled.isChecked())
+        except (OSError,ValueError) as ex:QMessageBox.warning(self,APP,str(ex));return
+        self.check_update()
+    def manual_check(self):
+        self.check_update(manual=True)
+    def check_update(self,manual=False):
         if self.update_busy or self.pending_update or self.closing:return
+        if time.monotonic()<self.update_backoff:
+            if manual:self.update_note.setText('GitHub limitó las consultas. Reintenta más tarde.')
+            return
         try: d=updater.settings()
         except (OSError,ValueError) as ex:self.update_note.setText(str(ex));return
-        if not d['enabled']:return
+        if not d['repo'] or not (d['enabled'] or manual):return
         if not updater.installed():self.update_note.setText('Instala en App para actualizar automáticamente');return
-        self.update_busy=True;self.update_note.setText('Buscando actualización…')
+        self.update_busy=True;self.update_manual=manual;self.update_note.setText('Buscando actualización…')
         def run():
             try:
-                r=updater.latest(d['repo']); self.bridge.release.emit((r,updater.download(r),d['repo']) if r else None,None)
-            except Exception as ex:self.bridge.release.emit(None,str(ex))
+                r=updater.latest(d['repo']); self.bridge.release.emit((r,updater.download(r,self.bridge.update_progress.emit),d['repo']) if r else None,None)
+            except Exception as ex:self.bridge.release.emit(None,ex)
         threading.Thread(target=run,daemon=True).start()
+    def tray_activated(self,reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,QSystemTrayIcon.ActivationReason.DoubleClick):
+            if self.update_status:
+                self.open_update_progress()
+            else:self.show_window()
+    def open_update_progress(self):
+        if not self.update_status:return
+        if self.update_dialog is None:
+            # Unparented: clicking the tray opens only the progress dialog.
+            dialog=QDialog();dialog.setWindowIcon(icon());dialog.setWindowTitle('Actualizando Backup Desk');dialog.resize(420,110)
+            layout=QVBoxLayout(dialog);self.update_label=plain_label();self.update_label.setWordWrap(True);layout.addWidget(self.update_label)
+            self.update_bar=QProgressBar();self.update_bar.setRange(0,100);layout.addWidget(self.update_bar);self.update_dialog=dialog
+        self.refresh_update_progress();self.update_dialog.show();self.update_dialog.raise_();self.update_dialog.activateWindow()
+    def refresh_update_progress(self):
+        if self.update_dialog is not None and self.update_status:
+            phase,pct=self.update_status;self.update_label.setText(phase+' · progreso por etapas');self.update_bar.setValue(pct)
+    def show_update_progress(self,phase,done,total):
+        if self.closing:return
+        pct=updater.progress_percent(phase,done,total)
+        first=self.update_status is None
+        self.update_status=(phase,pct);self.update_note.setText(f'{phase} · {pct}%')
+        if first and self.isVisible() and not self.isMinimized():self.open_update_progress()
+        self.refresh_update_progress();self.render_tray()
+    def close_update_progress(self):
+        self.update_status=None
+        if self.update_dialog is not None:
+            self.update_dialog.close();self.update_dialog.deleteLater();self.update_dialog=None
+        self.render_tray()
     def update_result(self,result,error):
         self.update_busy=False
-        if error:self.update_note.setText('Actualización: '+error);return
-        if not result:self.update_note.setText('v'+__version__+' · Al día');return
+        if error:
+            self.close_update_progress();self.update_note.setText('Actualización: '+str(error))
+            if isinstance(error,updater.UpdateThrottled):self.update_backoff=time.monotonic()+error.seconds
+            logging.warning('Actualización: %s',error)
+            return
+        if not result:
+            self.close_update_progress();self.update_note.setText('v'+__version__+' · Al día');return
         try:
             configured=updater.settings()
-            if not configured['enabled'] or configured['repo']!=result[2]:
-                self.update_note.setText('Repositorio de actualización cambiado');return
-        except (OSError,ValueError):return
-        self.pending_update=result;self.update_note.setText('Actualización '+result[0]['tag']+' · esperando fin del archivo')
-        self.update_draining=True
+            if (not configured['enabled'] and not self.update_manual) or configured['repo']!=result[2]:
+                self.close_update_progress();self.update_note.setText('Configuración de actualización cambiada');return
+        except (OSError,ValueError):self.close_update_progress();return
+        self.pending_update=result;self.update_draining=True
+        self.show_update_progress('Actualización '+result[0]['tag']+' · esperando que termine el archivo en curso',0,0)
         for w in self.workers.values():w.engine.finish_file.set()
         self.drain_timer.start(500)
     def drain_update(self):
         if any(w.thread.is_alive() for w in self.workers.values()):return
-        self.drain_timer.stop()
-        try: updater.launch_update(self.pending_update[1])
-        except Exception as ex:
-            self.update_note.setText(str(ex));self.pending_update=None;self.update_draining=False;self.setEnabled(True)
-            self.workers={p.id:Worker(p,self.bridge) for p in self.profiles};return
-        self.closing=True;self.tray.hide();QApplication.instance().quit()
+        work=self.pending_update[1]
+        if self.update_helper is None:
+            self.save_layout()
+            try:
+                self.update_helper=updater.launch_update(work,show_window=self.isVisible() and not self.isMinimized(),show_progress=bool(self.update_dialog and self.update_dialog.isVisible()))
+                self.update_handoff_deadline=time.monotonic()+15
+            except Exception as ex:self.abort_update_handoff(ex)
+            return
+        # Keep the original icon alive until the replacement helper has created
+        # its tray icon. The helper does not touch App until this process exits.
+        if (work/'handoff.ready').is_file() and self.update_helper.poll() is None:
+            self.drain_timer.stop();self.closing=True;self.close_update_progress();self.tray.hide();QApplication.instance().quit();return
+        if self.update_helper.poll() is not None or time.monotonic()>self.update_handoff_deadline:
+            if self.update_helper.poll() is None:self.update_helper.terminate()
+            self.abort_update_handoff('No se pudo iniciar el asistente de actualización; se conserva esta versión.')
+    def abort_update_handoff(self,error):
+        self.drain_timer.stop();self.update_helper=None;self.close_update_progress();self.update_note.setText(str(error));self.pending_update=None;self.update_draining=False;self.setEnabled(True)
+        self.workers={p.id:Worker(p,self.bridge) for p in self.profiles}
     def persist(self):
         try:save_settings(self.profiles)
         except OSError as e:QMessageBox.critical(self,APP,f'No se guardó la configuración: {e}')
@@ -595,14 +735,18 @@ class MainWindow(QMainWindow):
         self.phase.setText(animated_phase(phase,active,now-self._phase_animation_start));self.activity.setVisible(active)
         total=d.get('bytes',0);verified=d.get('verified',0);files=d.get('files',0);complete=d.get('complete',0);current=d.get('current') or {};speed=current.get('speed',0);n=current.get('bytes',0);ct=current.get('total',0)
         copying=current.get('phase')=='Copiando' and not d.get('stale');writing=(copying or current.get('phase')=='Reparando bloques' and not d.get('stale'))
-        self.metrics['bytes'].setText(f'{size(verified)} / {size(total)}' if d else '—');self.metrics['files'].setText(f'{complete:,} / {files:,}' if d else '—');self.metrics['speed'].setText(size(speed)+'/s' if speed and writing else '—');self.metrics['eta'].setText(duration((ct-n)/speed) if speed and not d.get('stale') else '—')
-        self.metrics['global_eta'].setText(duration(max(0,total-verified-n)/speed) if speed and copying else '—');self.metrics['global_eta'].setToolTip('Estimación de escritura, no incluye la relectura y verificación SHA-256 ni la espera por nuevos volcados.')
+        self.metrics['bytes'].setText(f'{size(verified)} / {size(total)}' if d else '—');self.metrics['files'].setText(f'{complete:,} / {files:,}' if d else '—');self.metrics['speed'].setText(rate_text(d,'write'));self.metrics['verify_speed'].setText(rate_text(d,'read'));self.metrics['eta'].setText(duration(max(0,ct-n)/speed) if speed and not d.get('stale') else '—')
+        self.metrics['global_eta'].setText(total_eta_text(d));self.metrics['global_eta'].setToolTip('Estimación de escritura y relectura SHA-256 mediante medias móviles. No incluye esperas, reintentos, nuevos archivos ni lecturas auxiliares. Última = histórica, no cuenta atrás.')
+        self.metrics['nas_only'].setText(str(len(self.nas_only_records(d))) if d.get('source_inventory_complete') else 'Sin comprobar')
+        for k,kind in (('speed','write'),('verify_speed','read')):
+            rate=clean_metrics(d.get('rates')).get(kind)
+            self.metrics[k].setToolTip('Última medición: '+dt(rate['time'])+' · Media móvil: '+size(rate['rate'])+'/s' if rate else 'Sin mediciones históricas')
         online=d.get('nas_online')
         nas_state,nas_text=nas_status(d or {'phase':phase});self.metrics['nas'].setText(nas_text);self.nas_pilot.set_state(nas_state,nas_text);self.metrics['nas'].setToolTip(nas_text)
-        self.speed_graph.sample(speed if writing else 0)
+        self.speed_graph.sample(speed if writing else 0,speed if not d.get('stale') and current.get('phase') in ('Verificando temporal NAS','Verificando copia existente','Verificando NAS') else 0)
         if p and p.hardware_id: self.paths.setToolTip('Identidad del volumen: '+p.volume_id+' · identidad física registrada')
         elif p: self.paths.setToolTip('Identidad del volumen: '+p.volume_id+' · sin número de serie físico registrado')
-        frac=verified/total if total else (1 if files and files==complete else 0);self.global_bar.setValue(int(min(1,frac)*1000));self.global_bar.setFormat(f'{frac*100:.1f} % · verificado' if d else 'Sin datos')
+        frac=verified/total if total else (1 if files and files==complete else 0);self.global_bar.setValue(int(min(1,frac)*1000));self.global_bar.setFormat((f'{frac*100:.1f} % · '+('último inventario' if d.get('stale') or d.get('inventory_lagging') else 'verificado')) if d else 'Sin datos')
         stage=current.get('phase','')
         notes={'Abriendo origen':'Comprobando el disco y que el archivo no esté en uso.', 'Leyendo origen':'Calculando SHA-256 del original para comparar con una copia existente.', 'Comprobando parcial':'Comparando por red el tramo sin checkpoint o que necesita recuperarse.', 'Comprobando checkpoints':'Leyendo y calculando hashes del origen local para aprovechar los tramos registrados en NAS.', 'Comprobando último checkpoint NAS':'Leyendo únicamente el último tramo registrado de la NAS antes de continuar.', 'Reparando bloques':'Reescribiendo únicamente los tramos dañados del temporal. Después se verificará otra vez el archivo completo.', 'Copiando':'Escribiendo el archivo temporal en la NAS.', 'Guardando temporal':'Vaciando los datos pendientes al almacenamiento de red.', 'Verificando temporal NAS':'El temporal ya está escrito en la NAS; todavía no se muestra en su ruta final.', 'Verificando copia existente':'Comparando una copia que ya existe en la NAS.', 'Verificando NAS':'Releyendo los datos de la NAS antes de validar.', 'Publicando copia':'Colocando la copia verificada en su ruta definitiva.', 'Registrando verificación':'Guardando el manifiesto SHA-256 en la NAS.'}
         if current and not d.get('stale'):
@@ -610,24 +754,32 @@ class MainWindow(QMainWindow):
         else:
             self.current.setText('<b>Último archivo registrado:</b> '+escape(str(current.get('file','')))+' (sin actividad confirmada)' if current else 'Sin transferencia activa');self.file_bar.setValue(0);self.file_bar.setFormat('—')
         self.render_tray()
-        self.states.setText('  ·  '.join(f'{k}: {v}' for k,v in sorted(d.get('states',{}).items())));self.footer.setText(f"{'NAS · actividad reciente de otro equipo' if d.get('remote_active') else 'NAS · último estado registrado' if d.get('shared') and d.get('nas_online') else 'Sin actualización actual' if d.get('stale') else 'Estado local'} · Equipo: {d.get('host','—')} · Último escaneo: {dt(d.get('scan_time'))} · Actualizado: {dt(d.get('time'))} · Conflictos: {d.get('conflicts',0)}")
+        self.states.setText('  ·  '.join(f'{k}: {v}' for k,v in sorted(d.get('states',{}).items())));self.footer.setText(f"{'NAS · actividad reciente de otro equipo' if d.get('remote_active') else 'NAS · actividad anunciada sin confirmar' if d.get('remote_reported') else 'NAS · último estado registrado' if d.get('shared') and d.get('nas_online') else 'Sin actualización actual' if d.get('stale') else 'Estado local'} · Equipo: {d.get('host','—')} · Último escaneo: {dt(d.get('scan_time'))} · Inventario: {dt(d.get('inventory_time',d.get('time')))} · Heartbeat: {dt(d.get('heartbeat_time'))} · Conflictos: {d.get('conflicts',0)}")
+        self.footer.setToolTip(f"Bloqueo SMB: {d.get('lock_observation')} · Inventario leído: {d.get('inventory_read_ok')} · Retraso: {bool(d.get('inventory_lagging'))} · {d.get('monitor_error','')}")
         if force or time.monotonic()-self.last_table>1:
-            self.last_table=time.monotonic();fill(self.groups,[(g['path'],size(g['verified']),size(g['bytes']),f"{g['done']}/{g['files']}",(100*g['verified']/g['bytes'],) if g['bytes'] else '—') for g in d.get('groups',[])])
+            self.last_table=time.monotonic();self.render_groups(d)
             if self.tabs.currentIndex()==1:self.render_files()
             elif self.tabs.currentIndex()==2:self.render_history()
             elif self.tabs.currentIndex()==3:self.render_errors()
     def render_files(self,*_):
-        d=self.snapshots.get(self.current_id,{}) ; rows=d.get('rows',[]);q=self.search.text().casefold();f=self.filter.currentText()
+        d=self.snapshots.get(self.current_id,{}) ; rows=list(d.get('rows',[]));q=self.search.text().casefold();f=self.filter.currentText()
+        rows.extend({'rel':r['rel'],'size':(r.get('source') or [0])[0],'state':'Solo NAS','detail':'No presente en el último escaneo completo del origen · registro de verificación previo: '+str(r.get('target',''))} for r in self.nas_only_records(d))
         def match(r):
-            s=r['state'];return q in r['rel'].casefold() and (f=='Todos' or f=='Pendientes' and s not in DONE or f=='Verificados' and s in DONE or f=='Conflictos' and 'Conflicto' in s or f=='Errores' and s=='Error')
-        rr=[r for r in rows if match(r)];fill(self.files,[(r['rel'],size(r['size']),r['state'],r.get('detail','')) for r in rr[:1000]]);self.file_note.setText(f'{min(1000,len(rr))} de {len(rr)} coincidencias visibles'+(' · inventario mostrado limitado a 10.000 archivos' if d.get('rows_truncated') else ''))
+            s=r['state'];return q in r['rel'].casefold() and (f=='Todos' or f=='Pendientes' and s not in DONE and s!='Solo NAS' or f=='Verificados' and s in DONE or f=='Conflictos' and 'Conflicto' in s or f=='Solo NAS' and s=='Solo NAS' or f=='Errores' and s=='Error')
+        rr=[r for r in rows if match(r)];fill(self.files,[(r['rel'],size(r['size']),r['state'],r.get('detail','')) for r in rr[:1000]])
+        for i,r in enumerate(rr[:1000]):
+            item=self.files.item(i,2)
+            if item is not None:
+                color=QColor('#d98c2f') if 'Conflicto' in r['state'] else self.palette().color(QPalette.ColorRole.PlaceholderText) if r['state']=='Solo NAS' else self.palette().color(QPalette.ColorRole.Text)
+                item.setForeground(color)
+        self.file_note.setText(f'{min(1000,len(rr))} de {len(rr)} coincidencias visibles'+(' · inventario mostrado limitado a 10.000 archivos' if d.get('rows_truncated') else ''))
     def render_history(self,*_):
         d=self.snapshots.get(self.current_id,{})
         rows=d.get('backups',[]);q=self.history_search.text().casefold()
         selected=[r for r in rows if q in r.get('rel','').casefold()]
         selected.sort(key=lambda r:r.get('rel','').casefold())
         fill(self.history,[(r.get('rel',''),size((r.get('source') or [0])[0]),dt(r.get('verified_at')),r.get('computer','—'),r.get('target','')+'  |  '+r.get('sha256','')) for r in selected[:1000]])
-        self.history_note.setText(f'{min(1000,len(selected))} de {len(selected)} coincidencias · {len(rows)} rutas con registro de verificación. Incluye las que ya no están en el origen. Los registros reflejan la última verificación, no una auditoría instantánea.')
+        self.history_note.setText(f'{len(self.nas_only_records(d))} registros solo NAS (último escaneo completo) · {min(1000,len(selected))} de {len(selected)} coincidencias · {len(rows)} rutas con registro de verificación. Incluye las que ya no están en el origen. Los registros reflejan la última verificación, no una auditoría instantánea.')
     def render_errors(self):
         d=self.snapshots.get(self.current_id,{})
         err=d.get('errors',[])+[f"{r['rel']}: {r['detail']}" for r in d.get('rows',[]) if r.get('state') in ('Error','Conflicto respaldado')]
@@ -646,7 +798,9 @@ class MainWindow(QMainWindow):
         if self.closing:event.accept()
         elif not self.tray.isVisible():
             self.quit(); event.accept() if self.closing else event.ignore()
-        else:self.hide();event.ignore()
+        else:
+            if self.update_dialog is not None:self.update_dialog.hide()
+            self.hide();event.ignore()
     def quit(self):
         if self.closing or self.update_draining:return
         if any(w.thread.is_alive() and not w.paused.is_set() for w in self.workers.values()):
@@ -661,17 +815,17 @@ class SpeedGraph(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
     def sizeHint(self):return QSize(340,132)
     def reset(self):self.values=[];self.last=0;self.update()
-    def sample(self,speed):
+    def sample(self,speed,read_speed=0):
         now=time.monotonic()
         if now-self.last<1:return
-        self.last=now;self.values=[(t,v) for t,v in self.values if now-t<=60]+[(now,max(0,speed)/1e6)];self.update()
+        self.last=now;self.values=[(t,v,r) for t,v,r in self.values if now-t<=60]+[(now,max(0,speed)/1e6,max(0,read_speed)/1e6)];self.update()
     def paintEvent(self,event):
         import math
         q=QPainter(self);q.setRenderHint(QPainter.RenderHint.Antialiasing);pal=self.palette();q.fillRect(self.rect(),pal.color(QPalette.ColorRole.Base))
         fg=pal.color(QPalette.ColorRole.Text);grid=pal.color(QPalette.ColorRole.Mid);accent=pal.color(QPalette.ColorRole.Highlight)
-        q.setPen(fg);q.drawText(7,15,'Velocidad (MB/s)')
-        if self.values:q.drawText(self.rect().adjusted(0,0,-8,0),Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignRight,f'{self.values[-1][1]:.1f}'.replace('.',','))
-        peak=max((v for _,v in self.values),default=0);raw=max(1,peak)/3;power=10**math.floor(math.log10(raw));step=next(x*power for x in (1,2,2.5,5,10) if x*power>=raw);m=step*3
+        q.setPen(fg);q.drawText(7,15,'MB/s · Copia / Verificación')
+        if self.values:q.drawText(self.rect().adjusted(0,0,-8,0),Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignRight,f'{self.values[-1][1]:.1f} / {self.values[-1][2]:.1f}'.replace('.',','))
+        peak=max((max(v,r) for _,v,r in self.values),default=0);raw=max(1,peak)/3;power=10**math.floor(math.log10(raw));step=next(x*power for x in (1,2,2.5,5,10) if x*power>=raw);m=step*3
         fmt=lambda v:f'{v:g}'.replace('.',',')
         left=max(34,q.fontMetrics().horizontalAdvance(fmt(m))+9);right=self.width()-10;top=25;bottom=self.height()-22
         if right-left<20 or bottom-top<20:q.end();return
@@ -679,10 +833,11 @@ class SpeedGraph(QWidget):
             y=round(bottom-i*(bottom-top)/3);q.setPen(grid);q.drawLine(left,y,right,y);q.setPen(fg);q.drawText(2,y+4,fmt(i*step))
         for i in range(4):
             x=round(left+i*(right-left)/3);q.setPen(grid);q.drawLine(x,top,x,bottom);q.setPen(fg);label=['−60','−40','−20','0 s'][i];q.drawText(max(1,min(self.width()-q.fontMetrics().horizontalAdvance(label)-1,x-q.fontMetrics().horizontalAdvance(label)//2)),bottom+15,label)
-        q.setPen(QPen(accent,2));now=self.last
-        points=[(round(right-(now-t)*(right-left)/60),round(bottom-v/m*(bottom-top))) for t,v in self.values]
-        for i in range(1,len(points)):q.drawLine(*points[i-1],*points[i])
-        if points:q.drawPoint(*points[-1])
+        now=self.last
+        for index,color,style in ((1,accent,Qt.PenStyle.SolidLine),(2,QColor('#39b85a'),Qt.PenStyle.DashLine)):
+            q.setPen(QPen(color,2,style));points=[(round(right-(now-row[0])*(right-left)/60),round(bottom-row[index]/m*(bottom-top))) for row in self.values]
+            for i in range(1,len(points)):q.drawLine(*points[i-1],*points[i])
+            if points:q.drawPoint(*points[-1])
         q.end()
 
 def load_theme():
@@ -745,7 +900,11 @@ def main():
     apply_theme(app,load_theme())
     try: app.styleHints().colorSchemeChanged.connect(lambda _:apply_theme(app,'Automático') if load_theme()=='Automático' else None)
     except AttributeError: pass
-    window=MainWindow(profiles,'--tray' in sys.argv);code=app.exec();
+    window=MainWindow(profiles,'--tray' in sys.argv)
+    if '--updated' in sys.argv:
+        window.update_note.setText('Actualizado correctamente a '+__version__)
+        if '--tray' not in sys.argv:QTimer.singleShot(500,lambda:window.tray.showMessage(APP,'Actualizado correctamente a '+__version__,QSystemTrayIcon.MessageIcon.Information,5000))
+    code=app.exec();
     window.save_layout()
     for w in window.workers.values():w.stop.set()
     for w in window.workers.values():w.thread.join(timeout=0.5)

@@ -139,6 +139,11 @@ jobs:
         shell: pwsh
         run: |
           ./tests/windows/test-legacy-runtime-transition.ps1 -Distribution (Resolve-Path 'dist/BackupDesk').Path
+      - name: Exercise new updater tray handoff and window restore
+        shell: pwsh
+        run: |
+          ./.venv/Scripts/python.exe tools/test_update_handoff.py
+          if ($LASTEXITCODE -ne 0) { throw 'New updater handoff failed' }
       - name: Prepare private draft release for licensing review
         if: inputs.draft
         shell: pwsh

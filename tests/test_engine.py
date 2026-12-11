@@ -499,3 +499,59 @@ def test_local_probe_before_network_failure(project,monkeypatch):
     src,base,p=project; base.rmdir(); e=new(p)
     assert e.probe_local()==src and e.local_probe[1]==src
     e.cycle(); assert e.phase=='Esperando NAS' and not base.exists()
+
+
+def test_diskless_observer_fresh_heartbeat_from_new_session(project,monkeypatch):
+    src,_,p=project; put(src,'clip',b'data'); writer=eng.Engine(p,lambda _:None,client_id='writer'); ready(writer)
+    snapshot=read_json(writer.store.snapshot)
+    snapshot.update(time=time.time()-120,session='old-session',host='PC-OLD',client_id='old',inventory_time=time.time()-120)
+    eng.atomic_json(writer.store.snapshot,snapshot)
+    eng.atomic_json(writer.store.activity,{'schema':1,'session':'new-session','client_id':'writer','host':'PC-WRITER','time':time.time(),'phase':'Copiando','message':'Nuevo archivo','current':{'file':'next.mov','bytes':1,'total':10},'inventory_time':time.time()})
+    def must_not_resolve(*args):raise AssertionError('NAS observer must not enumerate local devices')
+    monkeypatch.setattr(Profile,'resolve',must_not_resolve)
+    events=[]; reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.observe_without_disk();d=events[-1]
+        assert d['remote_active'] and d['host']=='PC-WRITER' and d['current']['file']=='next.mov'
+        assert d['complete']==1 and d['inventory_lagging'] and d['inventory_read_ok']
+        assert d['inventory_time']<d['heartbeat_time']
+    reader.observe_without_disk();d=events[-1]
+    assert not d['remote_active'] and d['remote_reported'] and 'sin confirmar' in d['phase']
+
+
+def test_heartbeat_without_inventory_is_observable(project):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    writer.store.snapshot.unlink()
+    eng.atomic_json(writer.store.activity,{'schema':1,'session':'new','client_id':'writer','host':'PC-WRITER','time':time.time(),'phase':'Escaneando','message':'Cargando','current':{}})
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.observe_without_disk();d=events[-1]
+        assert d['remote_active'] and not d['inventory_read_ok'] and d['inventory_lagging']
+
+
+def test_fresh_inventory_progress_not_overridden_by_heartbeat(project):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    snapshot=read_json(writer.store.snapshot)
+    eng.atomic_json(writer.store.activity,{**snapshot,'time':time.time()-10,'phase':'Copiando','complete':0,'verified':0})
+    events=[];reader=eng.Engine(p,events.append,client_id='reader');reader.observe_without_disk()
+    assert events[-1]['complete']==1 and not events[-1]['remote_active']
+
+
+def test_full_depth_groups_and_deleted_source_record(project):
+    from backup_desk.metrics import inventory_only
+    src,_,p=project;f=put(src,'A/B/C/D/clip',b'data');writer=new(p);ready(writer)
+    d=writer.last_snapshot;groups={g['path']:g for g in d['groups']}
+    assert all(groups[k]['verified']==4 for k in ('A','A/B','A/B/C','A/B/C/D'))
+    assert d['verified']==4 and not inventory_only(d)
+    f.unlink();writer.cycle();assert (p.destination/'A/B/C/D/clip').read_bytes()==b'data'
+    assert [r['rel'] for r in inventory_only(writer.last_snapshot)]==['A/B/C/D/clip']
+
+
+def test_interrupted_reconciliation_does_not_replace_previous_inventory(project):
+    src,_,p=project;put(src,'clip',b'data');writer=new(p);ready(writer)
+    previous=read_json(writer.store.snapshot)
+    observer=eng.Engine(p,lambda _:None)
+    observer._scan_previous=previous;observer.phase='Interrumpido'
+    d=observer.snapshot()
+    assert d['complete']==previous['complete'] and d['verified']==previous['verified']
+    assert d['inventory_reconciling'] and d['inventory_time']==previous['inventory_time']

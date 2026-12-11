@@ -37,7 +37,7 @@ def tray_summary(d):
     known=bool(d) and (total>0 or files>0 or bool(d.get('scan_time')))
     frac=min(1,max(0,verified/total if total else (1 if files==complete and known else 0)))
     progress=f'{frac*100:.1f} % · {complete}/{files} archivos' if known else 'Sin inventario'
-    if d.get('stale') and known:progress+=' (último registro)'
+    if (d.get('stale') or d.get('inventory_lagging')) and known:progress+=' (último registro)'
     stage=current.get('phase','');speed=current.get('speed',0) if live else 0
     writing=stage in ('Copiando','Reparando bloques') and live
     speed_text=(('Escritura' if writing else 'Fase actual')+': '+size(speed)+'/s') if speed>0 else 'Velocidad: —'
@@ -45,6 +45,10 @@ def tray_summary(d):
         left=max(0,total-verified-current.get('bytes',0)) if stage=='Copiando' else max(0,current.get('total',0)-current.get('bytes',0))
         eta=('Restante de escritura' if stage=='Copiando' else 'Restante de fase')+': '+duration(left/speed)
     else:eta='Restante: —'
+    if d.get('rates'):
+        speed_text='Copia: '+rate_text(d,'write')+' · Verificación: '+rate_text(d,'read')
+        total=total_eta_text(d)
+        if total!='—': eta='Restante total: '+total
     phase=d.get('phase') or 'Conectando'
     return {'state':phase,'progress':progress,'frac':frac,'known':known,'speed':speed_text,'eta':eta}
 
@@ -70,3 +74,77 @@ def tray_badge_pixels(px):
                 continue
             role='core' if d2<core**2 else 'light' if d2<inner**2 else 'dark'
             yield x,y,role
+
+
+def rate_text(d, kind):
+    from .metrics import clean_metrics, WRITE_PHASES, READ_PHASES
+    rates=clean_metrics(d.get('rates'))
+    current=d.get('current') or {}
+    active=not d.get('stale') and current.get('phase') in (WRITE_PHASES if kind=='write' else READ_PHASES)
+    if active and current.get('speed',0)>0:
+        return size(current['speed'])+'/s'
+    if kind in rates:
+        return size(rates[kind]['last'])+'/s · última'
+    return '—'
+
+
+def total_eta_text(d):
+    from .metrics import estimate
+    import math
+    live=not d.get('stale') and not d.get('inventory_reconciling') and not d.get('inventory_lagging') and (d.get('phase') not in ('Pausado','Esperando disco','Esperando NAS','Esperando / error','Error','Deteniendo'))
+    if live:
+        current=estimate(d)
+        if current is not None: return duration(current)
+    old=d.get('estimated_seconds')
+    if isinstance(old,(int,float)) and math.isfinite(old) and old>=0:
+        return duration(old)+' · última'
+    return '—'
+
+
+def folder_rows(d):
+    """Presentation-only hierarchy, including historical NAS-only records.
+
+    Parent aggregates are not added into the global total. Old flat snapshots
+    are supported until the next complete scan publishes the new hierarchy.
+    """
+    from .metrics import inventory_only
+    groups={}
+    def ensure(path):
+        return groups.setdefault(path,{'path':path,'bytes':0,'verified':0,'files':0,'done':0,'nas_only':0})
+    def parents(path):
+        parts=path.split('/')
+        return ['/'.join(parts[:i]) for i in range(1,len(parts)+1)]
+    if d.get('group_schema')==2:
+        for g in d.get('groups',[]):
+            if g.get('path'): groups[g['path']]={**g,'nas_only':0}
+    elif isinstance(d.get('rows'),list) and not d.get('rows_truncated'):
+        # Old group rows were exclusive, not recursive. Rebuild exact paths
+        # from the complete file list instead of summing overlapping buckets.
+        for g in d.get('groups',[]):
+            if g.get('path'):
+                for path in parents(g['path']):ensure(path)
+        for row in d['rows']:
+            parts=row['rel'].split('/')[:-1]
+            for path in parents('/'.join(parts)) if parts else ['(raíz)']:
+                g=ensure(path); ok=row['state'] in ('Verificado','Conflicto respaldado')
+                g['bytes']+=row['size'];g['verified']+=row['size'] if ok else 0;g['files']+=1;g['done']+=int(ok)
+    else:
+        for g in d.get('groups',[]):
+            if not g.get('path'):continue
+            for path in parents(g['path']):
+                dest=ensure(path)
+                for k in ('bytes','verified','files','done'):dest[k]+=g[k]
+    for record in inventory_only(d):
+        parts=record['rel'].split('/')[:-1]
+        for path in (['(raíz)'] if not parts else ['/'.join(parts[:i]) for i in range(1,len(parts)+1)]):
+            g=groups.setdefault(path,{'path':path,'bytes':0,'verified':0,'files':0,'done':0,'nas_only':0})
+            g['nas_only']+=1
+    # Old versions only supplied leaf groups of at most two levels. Synthesize
+    # missing parents from their immediate children, not from already counted parents.
+    for path in sorted(list(groups),key=lambda p:p.count('/'),reverse=True):
+        if '/' not in path: continue
+        parent=path.rsplit('/',1)[0]
+        if parent not in groups:
+            children=[g for k,g in groups.items() if '/' in k and k.rsplit('/',1)[0]==parent]
+            groups[parent]={'path':parent,**{k:sum(g[k] for g in children) for k in ('bytes','verified','files','done','nas_only')}}
+    return sorted(groups.values(),key=lambda g:(g['path'].count('/'),g['path'].casefold()))

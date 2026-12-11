@@ -113,3 +113,39 @@ def test_latest_private_repo_clear_message(monkeypatch):
     monkeypatch.setattr(updater,'request',fail)
     with pytest.raises(ValueError,match='Repositorio privado.*404'):
         updater.latest('owner/repo')
+
+
+def test_update_milestone_percentages():
+    p=updater.progress_percent
+    assert [p('Descargando actualización',n,100) for n in (0,50,100)]==[0,40,80]
+    assert p('Verificando y preparando archivos',0,0)==85
+    assert p('Comprobando requisitos de Windows',0,0)==90
+    assert p('Actualización v1.4.5 · esperando',0,0)==92
+    assert updater.POLL_MS==180_000
+
+
+def test_official_package_never_switches_feed(tmp_path,monkeypatch):
+    monkeypatch.setattr(updater,'DATA',tmp_path)
+    monkeypatch.setattr(updater,'SETTINGS',tmp_path/'updates.json')
+    monkeypatch.setattr(updater,'defaults',lambda:{'repo':updater.OFFICIAL_REPO,'enabled':True})
+    atomic_json(updater.SETTINGS,{'repo':'other/repo','enabled':False})
+    assert updater.settings()=={'repo':updater.OFFICIAL_REPO,'enabled':False}
+    updater.configure('other/repo',True)
+    assert updater.settings()=={'repo':updater.OFFICIAL_REPO,'enabled':True}
+
+
+def test_update_throttles_at_github_rate_limit(monkeypatch):
+    from urllib.error import HTTPError
+    def fail(url): raise HTTPError(url,429,'Rate limited',{'Retry-After':'600'},None)
+    monkeypatch.setattr(updater,'request',fail)
+    with pytest.raises(updater.UpdateThrottled) as ex:updater.latest('owner/repo')
+    assert ex.value.seconds==600
+
+
+def test_helper_keeps_tray_and_window_restore_independent():
+    script=updater.APPLY
+    assert 'Windows.Forms.NotifyIcon' in script and 'add_MouseClick' in script
+    assert 'if ($ShowProgress -or $ShowWindow) { $form.Show() }' in script
+    assert "if (-not $ShowWindow) { $launchArgs+='--tray' }" in script
+    assert script.index('handoff.ready') < script.index('Move-Item -LiteralPath $dest -Destination $previous')
+    assert "Start-App -Updated" in script

@@ -178,3 +178,36 @@ def test_tray_badge_visible_at_native_sizes(app):
         assert green>=12 and red>=12
         assert any(ready.pixelColor(x,y).name()=='#f6f6f6' for x,y in pixels), px
         assert any(ready.pixelColor(x,y).name()=='#202020' for x,y in pixels), px
+
+
+def test_update_progress_respects_tray_and_click(app,tmp_path,monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+    monkeypatch.setattr(ui,'DATA',tmp_path)
+    monkeypatch.setattr(ui,'autostart_enabled',lambda:False)
+    monkeypatch.setattr(ui.MainWindow,'check_update',lambda self:None)
+    window=ui.MainWindow([])
+    try:
+        window.hide();window.show_update_progress('Descargando actualización',50,100)
+        assert window.update_dialog is None and not window.isVisible()
+        assert '40%' in window.tray.toolTip()
+        window.tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
+        assert window.update_dialog.isVisible() and not window.isVisible()
+        assert window.update_bar.value()==40
+        window.close_update_progress();window.show()
+        window.show_update_progress('Descargando actualización',100,100)
+        assert window.update_dialog.isVisible() and window.update_bar.value()==80
+        window.close_update_progress()
+    finally:
+        window.timer.stop();window.update_timer.stop();window.accent_timer.stop();window.layout_timer.stop()
+        window.close_update_progress();window.closing=True;window.tray.hide();window.close()
+
+
+def test_deep_tree_expansion_preserved(app):
+    tree=ui.folder_tree()
+    groups=[{'path':path,'verified':1,'bytes':2,'done':1,'files':2,'nas_only':0} for path in ('A','A/B','A/B/C')]
+    ui.fill_tree(tree,groups,'profile',{'A','A/B'})
+    root=tree.topLevelItem(0);assert root.isExpanded() and root.child(0).isExpanded()
+    assert root.child(0).child(0).text(0)=='C'
+    ui.fill_tree(tree,[{**g,'verified':2} for g in groups],'profile',{'A','A/B'})
+    assert tree.topLevelItem(0).child(0).isExpanded()
+    tree.close()

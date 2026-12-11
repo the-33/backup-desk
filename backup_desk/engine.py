@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 from . import platform_io as io
 from .checkpoints import Journal, write_all, flush
+from .metrics import TransferMetrics, estimate
 from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
 
 BLOCK = 4*1024*1024
@@ -52,6 +53,17 @@ def digest(f, check, report=lambda n:None, block=None):
         if not b: break
         h.update(b); n+=len(b); report(n)
     return h.hexdigest(), n
+
+def read_telemetry(path):
+    # Readers of replaceable telemetry must permit DELETE sharing on Windows.
+    # Never use this reader for manifests, lock ownership or write authorization.
+    if not io.WINDOWS: return read_json(path)
+    import json
+    try:
+        with io.win_open(path,0x80000000,7,3,0x00200000,'rb') as f:
+            return json.loads(f.read().decode('utf-8'))
+    except FileNotFoundError: return None
+
 
 def key(rel): return hashlib.sha256(rel.casefold().encode('utf-8')).hexdigest()
 
@@ -152,7 +164,7 @@ class Store:
         return d
 
 class Engine:
-    def __init__(self,profile:Profile,emit:Callable[[dict],None],stop=None,paused=None,audit=None,client_id=""):
+    def __init__(self,profile:Profile,emit:Callable[[dict],None],stop=None,paused=None,audit=None,client_id="", initial_metrics=None):
         self.profile=profile; self.emit=emit
         self.stop=stop or threading.Event(); self.paused=paused or threading.Event(); self.audit=audit or threading.Event()
         self.store=Store(profile.destination); self.seen={}; self.entries=[]; self.scan_errors=[]; self.source=None
@@ -160,7 +172,8 @@ class Engine:
         self.message=''; self.phase='Esperando'; self.last_scan=0.; self._last_source=None
         self.session=uuid.uuid4().hex; self.client_id=client_id; self.last_remote={}; self.discovery=None; self.finish_file=threading.Event(); self.required_hardware=''
         self._speed_samples=[]; self._speed_key=None; self.last_full=0.
-        self.scan_count=0; self.scan_started=0.; self.scan_duration=0.; self._activity={}; self._running=False; self._merged_at=0.; self.local_probe=None; self.wake_discovery=threading.Event(); self._scan_previous=None
+        self.metrics=TransferMetrics(initial_metrics); self._remote_seen=None; self.directories=set(); self.last_estimate=None
+        self.scan_count=0; self.scan_started=0.; self.scan_duration=0.; self._activity={}; self._running=False; self._merged_at=0.; self.local_probe=None; self.wake_discovery=threading.Event(); self._scan_previous=None; self._observer_error=None
         self.block=profile.transfer_block_mib*1024*1024 if profile.transfer_block_mib else BLOCK
     def check(self):
         if self.stop.is_set() or self.paused.is_set(): raise Interrupted()
@@ -176,28 +189,42 @@ class Engine:
                 idx=known.get(k)
                 if idx is None: entries.append(e)
                 elif entries[idx].sig!=e.sig and entries[idx].state!='En curso': entries[idx]=e
+        for directory in self.directories:
+            groups.setdefault(directory,{'path':directory,'bytes':0,'verified':0,'files':0,'done':0})
         for e in entries:
             total+=e.size; ok=e.state in DONE; verified+=e.size if ok else 0; complete+=int(ok); conflicts+=int(e.state in ('Conflicto respaldado','Conflicto'))
             states[e.state]=states.get(e.state,0)+1
-            parts=e.rel.split('/'); group='/'.join(parts[:min(2,len(parts)-1)]) or '(raíz)'
-            g=groups.setdefault(group,{'path':group,'bytes':0,'verified':0,'files':0,'done':0}); g['bytes']+=e.size; g['verified']+=e.size if ok else 0; g['files']+=1; g['done']+=int(ok)
-        result={'schema':1,'project':self.profile.name,'phase':self.phase,'message':self.message,'host':socket.gethostname(),'time':time.time(),'scan_time':self.last_scan,'source':str(self.source or ''),'destination':str(self.profile.destination),'files':len(entries),'complete':complete,'bytes':total,'verified':verified,'conflicts':conflicts,'states':states,'groups':sorted(groups.values(),key=lambda g:g['path'].casefold()),'current':dict(self.current),'errors':self.scan_errors[:100],'rows':[vars(e).copy() for e in entries],'backups':list((self.store.catalog or {}).values()),'session':self.session,'client_id':self.client_id,'shared':False,'nas_online':True if self.lease else None,'scan_count':self.scan_count,'scan_duration':self.scan_duration,'scan_elapsed':time.monotonic()-self.scan_started if self.scan_started else 0}
-        if self.phase=='Escaneando' and self._scan_previous:
+            parts=e.rel.split('/')[:-1]
+            for group in (['(raíz)'] if not parts else ['/'.join(parts[:i]) for i in range(1,len(parts)+1)]):
+                g=groups.setdefault(group,{'path':group,'bytes':0,'verified':0,'files':0,'done':0}); g['bytes']+=e.size; g['verified']+=e.size if ok else 0; g['files']+=1; g['done']+=int(ok)
+        result={'schema':1,'project':self.profile.name,'phase':self.phase,'message':self.message,'host':socket.gethostname(),'time':time.time(),'scan_time':self.last_scan,'source':str(self.source or ''),'destination':str(self.profile.destination),'files':len(entries),'complete':complete,'bytes':total,'verified':verified,'conflicts':conflicts,'states':states,'groups':sorted(groups.values(),key=lambda g:g['path'].casefold()),'group_schema':2,'current':dict(self.current),'errors':self.scan_errors[:100],'rows':[vars(e).copy() for e in entries],'backups':list((self.store.catalog or {}).values()),'session':self.session,'client_id':self.client_id,'shared':False,'nas_online':True if self.lease else None,'scan_count':self.scan_count,'scan_duration':self.scan_duration,'scan_elapsed':time.monotonic()-self.scan_started if self.scan_started else 0,'rates':self.metrics.rates.copy(),'source_inventory_complete':bool(self.source and self.last_scan and not self.scan_errors),'inventory_time':time.time()}
+        if self._scan_previous is not None:
             # This is presentation only, never input to queue or verification.
-            for k in ('files','complete','bytes','verified','conflicts','states','groups','rows','backups','scan_time'):
+            for k in ('files','complete','bytes','verified','conflicts','states','groups','rows','backups','scan_time','inventory_time','source_inventory_complete'):
                 if k in self._scan_previous: result[k]=self._scan_previous[k]
+            result['group_schema']=self._scan_previous.get('group_schema',1)
+            result['inventory_time']=self._scan_previous.get('inventory_time',self._scan_previous.get('time',0))
+            result['source_inventory_complete']=bool(self._scan_previous.get('source_inventory_complete'))
             result['inventory_reconciling']=True
+        if not result.get('inventory_reconciling'):
+            value=estimate(result)
+            if value is not None: self.last_estimate=value
+        result['estimated_seconds']=self.last_estimate
         return result
     def update(self,force=False,shared=True,publish=False):
         now=time.monotonic()
         self._activity={'schema':1,'session':self.session,'client_id':self.client_id,'host':socket.gethostname(),
-                        'phase':self.phase,'message':self.message,'current':dict(self.current),'scan_count':self.scan_count}
+                        'phase':self.phase,'message':self.message,'current':dict(self.current),'scan_count':self.scan_count,'rates':self.metrics.rates.copy(),'estimated_seconds':self.last_estimate}
         if not force and not publish and now-self.last_emit<0.25: return
         self.last_emit=now
-        if publish or not self.last_snapshot or now-self.last_full>=1:
+        if publish or not self.last_snapshot or now-self.last_full>=1 or (shared and self.lease and now-self.last_shared>=STATUS_INTERVAL):
             d=self.snapshot(); self.last_full=now
         else:
-            d={**self.last_snapshot,'phase':self.phase,'message':self.message,'time':time.time(),'current':dict(self.current),'scan_count':self.scan_count,'scan_elapsed':now-self.scan_started if self.scan_started else 0}
+            d={**self.last_snapshot,'phase':self.phase,'message':self.message,'time':time.time(),'current':dict(self.current),'scan_count':self.scan_count,'rates':self.metrics.rates.copy(),'scan_elapsed':now-self.scan_started if self.scan_started else 0}
+        if not d.get('inventory_reconciling'):
+            value=estimate(d)
+            if value is not None: self.last_estimate=value
+        d['estimated_seconds']=self.last_estimate
         self.last_snapshot=d; self.last_remote={}; self.emit(d)
         if shared and self.lease and (publish or now-self.last_shared>=STATUS_INTERVAL or not self.last_shared):
             self.lease.check()
@@ -218,7 +245,9 @@ class Engine:
             while not done.is_set():
                 try:
                     io.check_components(path)
-                    atomic_json(path,{**self._activity,'time':time.time()})
+                    snapshot=self.last_snapshot
+                    atomic_json(path,{**self._activity,'time':time.time(),
+                        'inventory_time':snapshot.get('inventory_time',0)})
                 except OSError as ex: LOG.warning('Heartbeat NAS: %s',ex)
                 done.wait(HEARTBEAT_INTERVAL)
         worker=threading.Thread(target=run,daemon=True); worker.start()
@@ -228,51 +257,94 @@ class Engine:
         self.phase=phase; self.message=message; self.current={}
         d=(self.last_remote or self.last_snapshot or self.snapshot()).copy()
         online=None if not remote else False; live=False; lock_state=None; same_host=False; recent=False
+        reported=False; errors=[]; fresh_inventory=False
         if remote:
             try:
-                io.check_components(self.store.snapshot)
+                io.check_components(self.store.meta/'project.json')
                 marker=read_json(self.store.meta/'project.json')
                 if marker==self.profile.identity:
                     online=True
-                    r=read_json(self.store.snapshot)
-                    if isinstance(r,dict) and r.get('schema')==1:
-                        # The small heartbeat can refresh phase/current without rewriting the full inventory.
+                    r=None; a=None
+                    for name,path in (('heartbeat',self.store.activity),('inventory',self.store.snapshot)):
                         try:
-                            io.check_components(self.store.activity)
-                            a=read_json(self.store.activity)
-                        except (OSError,ValueError,TypeError): a=None
-                        if isinstance(a,dict) and a.get('schema')==1 and a.get('session')==r.get('session') and a.get('host')==r.get('host') and a.get('client_id')==r.get('client_id') and a.get('time',0)>=r.get('time',0):
-                            r={**r,**{k:a[k] for k in ('phase','message','current','time','scan_count') if k in a}}
-                        d=r.copy(); self.last_remote=r.copy(); d['shared']=True
-                        age=time.time()-float(r.get('time',0))
-                        remote_id=r.get('client_id')
-                        same_host=(remote_id==self.client_id if remote_id and self.client_id else str(r.get('host','')).casefold()==socket.gethostname().casefold())
-                        recent=(-5<=age<=STATUS_TTL and r.get('phase') in LIVE_PHASES)
-                        if recent:
-                            lock_state=True if lock_busy else io.project_lock_held(self.store.meta/'lock')
-                        live=recent and not same_host and bool(r.get('host')) and lock_state is True
-            except (OSError,ValueError,TypeError): online=False
-        d.update({'local_phase':phase,'local_message':message,'source':str(self.source or ''),'destination':str(self.profile.destination),'stale':not live,'nas_online':online,'remote_active':live,'lock_busy':lock_busy or lock_state is True})
+                            io.check_components(path); value=read_telemetry(path)
+                            if isinstance(value,dict) and value.get('schema')==1:
+                                if name=='inventory': r=value
+                                else: a=value
+                        except (OSError,ValueError,TypeError) as ex: errors.append(f'{name}: {ex}')
+                    if r is not None:
+                        d=r.copy(); fresh_inventory=True; self.last_remote=r.copy()
+                    d['shared']=True
+                    d['inventory_time']=d.get('inventory_time',d.get('time',0)) if d.get('rows') is not None else 0
+                    d['inventory_lagging']=not fresh_inventory
+                    # The heartbeat is independent of the inventory. During a new
+                    # writer session, inventory may still be from the previous PC.
+                    # Do not combine counts from one snapshot with rows from another.
+                    t=time.time()
+                    if a is not None:
+                        aid=(a.get('session'),a.get('client_id'),a.get('host'),a.get('time'))
+                        changed=self._remote_seen is not None and aid!=self._remote_seen[0]
+                        if self._remote_seen is None or changed: self._remote_seen=(aid,time.monotonic(),changed)
+                        heartbeat_recent=(-5<=t-float(a.get('time',0))<=STATUS_TTL or
+                            self._remote_seen[2] and time.monotonic()-self._remote_seen[1]<=STATUS_TTL)
+                        # An older heartbeat must not override a terminal status
+                        # written by its same session, or a more recent inventory.
+                        same_session=r is not None and all(a.get(k)==r.get(k) for k in ('session','host','client_id'))
+                        newer=r is None or float(a.get('time',0))>=float(r.get('time',0))
+                        if heartbeat_recent and (newer or self._remote_seen[2] and not same_session):
+                            d.update({k:a[k] for k in ('phase','message','current','time','scan_count','rates','host','client_id','session','estimated_seconds') if k in a})
+                            d['heartbeat_time']=a.get('time',0)
+                            d['inventory_lagging']=bool(not fresh_inventory or not same_session or a.get('inventory_time',0)>d['inventory_time'])
+                            recent=d.get('phase') in LIVE_PHASES
+                    if not recent:
+                        recent=(-5<=t-float(d.get('time',0))<=STATUS_TTL and d.get('phase') in LIVE_PHASES)
+                    remote_id=d.get('client_id')
+                    same_host=(remote_id==self.client_id if remote_id and self.client_id else str(d.get('host','')).casefold()==socket.gethostname().casefold())
+                    reported=recent and not same_host and bool(d.get('host'))
+                    if recent: lock_state=True if lock_busy else io.project_lock_held(self.store.meta/'lock')
+                    live=reported and lock_state is True
+                else: errors.append('La identidad del respaldo no coincide o aún no está inicializado')
+            except (OSError,ValueError,TypeError) as ex:
+                online=False; errors.append(str(ex))
+            error='; '.join(errors)
+            if error and error!=self._observer_error: LOG.warning('Monitor NAS %s: %s',self.profile.name,error)
+            self._observer_error=error or None
+        d.update({'local_phase':phase,'local_message':message,'source':str(self.source or ''),'destination':str(self.profile.destination),'stale':not live,'nas_online':online,'remote_active':live,'remote_reported':reported,'lock_busy':lock_busy or lock_state is True,'lock_observation':lock_state,'monitor_error':'; '.join(errors),'inventory_read_ok':fresh_inventory})
+        announced_phase=d.get('phase') if reported else None
+        d['remote_phase']=announced_phase
         if live:
             d['phase']='Actividad remota: '+str(d.get('phase','Activo'))
             d['message']=f"Local: {message} · {d.get('host','otro equipo')}: {d.get('message') or d.get('phase','Activo')} · bloqueo SMB ocupado."
         else:
             d['phase']=phase; d['message']=message
             if lock_busy:
-                if same_host:
-                    d['phase']='Esperando bloqueo de la NAS'
-                    d['message']='El último estado pertenece a este equipo. El bloqueo SMB sigue ocupado; se reintentará sin borrar parciales ni forzar el desbloqueo.'
-                else:
-                    d['phase']='Esperando bloqueo de la NAS'
-                    d['message']='Bloqueo SMB ocupado; no se ha confirmado un equipo activo. Se reintentará automáticamente.'
-            elif recent and not same_host and lock_state is None:
-                d['message'] += ' · Actividad remota sin confirmar.'
+                d['phase']='Esperando bloqueo de la NAS'
+                d['message']='El último estado pertenece a este equipo. El bloqueo SMB sigue ocupado; se reintentará sin borrar parciales ni forzar el desbloqueo.' if same_host else 'Bloqueo SMB ocupado; no se ha confirmado un equipo activo. Se reintentará automáticamente.'
+            if reported:
+                if not lock_busy: d['phase']='Actividad remota sin confirmar: '+str(announced_phase or 'Activo')
+                d['message']+=f" · {d.get('host')}: actividad anunciada, bloqueo no confirmado."
+        if remote and online and not fresh_inventory: d['message']+=' · Inventario NAS no actualizado.'
+        elif d.get('inventory_lagging'): d['message']+=' · Inventario pendiente de sincronizar.'
+        if errors: d['message']+=' · '+errors[0]
         self.emit(d)
+    def observe_without_disk(self):
+        # Independent local discovery owns volume enumeration. An observer must
+        # not wait for USB queries or read disk.json before showing NAS status.
+        try:
+            self.store.refresh_meta()
+        except (OSError,ValueError,TypeError) as ex:
+            error=str(ex)
+            if error!=self._observer_error: LOG.warning('Monitor NAS %s: %s',self.profile.name,error)
+            self._observer_error=error
+            self.idle('Esperando NAS','No se pudo consultar el respaldo: '+error,remote=False)
+            return
+        self.idle('Pausado' if self.paused.is_set() else 'Esperando disco',
+                  'Pausa manual.' if self.paused.is_set() else 'Conecta el volumen y la carpeta de origen registrados.')
     def scan_check(self):
         self.check()
         if self.finish_file.is_set(): raise Interrupted()
     def scan(self):
-        errors=[]; entries=[]; visited=set(); new_seen={}; listing={}
+        errors=[]; entries=[]; visited=set(); new_seen={}; listing={}; directories=set()
         root=self.source
         def walk_error(exc): errors.append(str(exc))
         for base,dirs,files in os.walk(root,followlinks=False,onerror=walk_error):
@@ -288,6 +360,7 @@ class Engine:
                 except OSError as ex: errors.append(f'{p.relative_to(root)}: {ex}')
             dirs[:]=allowed
             if b!=root:
+                directories.add(b.relative_to(root).as_posix())
                 try: ensure_dir(self.store.dest.joinpath(*b.relative_to(root).parts))
                 except OSError as ex: errors.append(f'{b.relative_to(root)}: {ex}')
             for name in sorted(files,key=str.casefold):
@@ -314,7 +387,7 @@ class Engine:
                     errors.append(f'{rel}: {ex}')
                     if entries and entries[-1].rel==rel: entries[-1].state='Error'; entries[-1].detail=str(ex)
         if not root.is_dir(): raise OSError('El disco se desconectó durante el escaneo')
-        self.entries=entries; self.seen=new_seen; self.scan_errors=errors; self.last_scan=time.time()
+        self.entries=entries; self.directories=directories; self.seen=new_seen; self.scan_errors=errors; self.last_scan=time.time()
         if self.audit_mode:
             self.audit_pending.update(e.rel.casefold() for e in entries); self.audit_mode=False
         self.audit_pending.intersection_update(visited)
@@ -326,6 +399,7 @@ class Engine:
         if now-self._speed_samples[-1][0]>=.25: self._speed_samples.append((now,n))
         self._speed_samples=[v for v in self._speed_samples if now-v[0]<=8] or [(start,initial)]
         t,b=self._speed_samples[0]; speed=max(0,n-b)/max(.001,now-t)
+        self.metrics.observe(token,phase,n,now,start,initial)
         self.phase=phase; self.message=f'{phase}: {e.rel}'; self.current={'file':e.rel,'phase':phase,'bytes':n,'total':e.size,'speed':speed}
         self.update(force=transition)
     def verify_existing(self,e,source,target,sha=None):
@@ -525,7 +599,7 @@ class Engine:
             if self.required_hardware and (len(self.required_hardware)!=64 or any(c not in '0123456789abcdef' for c in self.required_hardware)): raise ValueError('Identidad física compartida no válida')
             self.source=self.profile.resolve(self.required_hardware) if self.required_hardware else self.profile.resolve()
             if str(self.source)!=self._last_source:
-                self.seen.clear(); self.store.catalog=None; self.discovery=None; self._merged_at=0.; self._last_source=str(self.source)
+                self.seen.clear(); self.store.catalog=None; self.discovery=None; self._merged_at=0.; self._last_source=str(self.source); self.last_scan=0.; self.directories=set()
             if self.paused.is_set(): self.seen.clear(); self.idle('Pausado','Pausa manual. No se iniciarán transferencias.'); return
             if self.source is None: self.idle('Esperando disco','Conecta el volumen y la carpeta de origen registrados.'); return
             src=self.source.resolve(); dst=self.profile.destination
@@ -542,7 +616,9 @@ class Engine:
                     bound=(disk or {}).get('hardware_id','')
                     if bound and bound!=self.required_hardware: raise ValueError('Ha cambiado la identidad compartida del disco; se volverá a detectar')
                     if self.required_hardware and not bound: atomic_json(disk_path,{'hardware_id':self.required_hardware})
-                    previous=read_json(self.store.snapshot)
+                    try: previous=read_telemetry(self.store.snapshot)
+                    except (OSError,ValueError,TypeError) as ex:
+                        LOG.warning('No se pudo leer inventario anterior: %s',ex); previous=None
                     self._scan_previous=previous if isinstance(previous,dict) and previous.get('schema')==1 else None
                     self.phase='Escaneando'; self.message='Cargando manifiestos de la NAS'; self.current={}; self.scan_count=0; self.scan_started=time.monotonic()
                     self.update(force=True,publish=True)
@@ -642,7 +718,7 @@ class Engine:
             except (OSError,ValueError,TypeError) as ex:
                 e.state='Error'; e.detail=str(ex); k=e.rel.casefold(); old=self.retries.get(k); attempts=old[1]+1 if old and old[0]==e.sig else 1; self.retries[k]=(e.sig,attempts,time.monotonic()+min(300,5*2**min(attempts,6)),str(ex)); LOG.warning('%s: %s',e.rel,ex); self.lease.check(force=True)
             finally: self.current={}
-            self.phase='Preparado'; self.message='Procesando cola de archivos'; self.update()
+            self.phase='Preparado'; self.message='Procesando cola de archivos'; self.update(force=True)
     def probe_local(self):
         """Advisory only: NAS identity must still be checked by the writer."""
         try:
@@ -685,7 +761,14 @@ class Engine:
         self._running=True
         scanner=threading.Thread(target=self.discover,daemon=True); scanner.start()
         while not self.stop.is_set() and not self.finish_file.is_set():
-            try: self.cycle()
+            try:
+                # With no known local disk, poll the NAS immediately even if
+                # hardware enumeration is blocked. A writer still revalidates
+                # the physical disk and shared identity in cycle().
+                probe=self.local_probe
+                if self.paused.is_set() or self.source is None and (not probe or probe[1] is None):
+                    self.observe_without_disk()
+                else: self.cycle()
             except Exception as ex:
                 LOG.exception('Error inesperado en %s',self.profile.name); self.idle('Error',str(ex),remote=False)
             # If the inventory is settled, let independent discovery wake a new
@@ -698,8 +781,7 @@ class Engine:
                     if d and d[0]==str(self.source) and d[1]>self.last_scan:
                         known={e.rel.casefold():e.sig for e in self.entries}
                         if known!={k:e.sig for k,e in d[2].items()}: break
-                    try:
-                        if (self.profile.resolve(self.required_hardware) if self.required_hardware else self.profile.resolve())!=self.source: break
-                    except (OSError,ValueError): break
+                    probe=self.local_probe
+                    if probe and probe[1]!=self.source: break
                     self.stop.wait(2)
             else: self.stop.wait(2 if self.source is None or self.paused.is_set() or self.last_remote else 5)

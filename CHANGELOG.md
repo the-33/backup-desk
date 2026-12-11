@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.5 — Monitoring, statistics, folder tree and update experience
+
+- Poll stable releases every three minutes with rate-limit backoff; fix the feed for official builds and separate checking from advanced settings. Show download and staged installation progress in a non-modal window only when visible or requested from the tray. Maintain an independent tray icon during replacement, preserve launch mode and log/recover failed swaps.
+- Read shared telemetry with delete sharing on Windows; decouple diskless monitoring from device enumeration, reconcile heartbeat and inventory timestamps independently, preserve previous inventory during incomplete reconciliation, and distinguish announced remote activity from confirmed SMB lock occupancy.
+- Retain measured copy/read-back rates and total ETA across local restarts; use moving averages and separate live graph series. Estimates are advisory, not a basis for skipping verification.
+- Expand the folder hierarchy to arbitrary depth, preserve per-profile expansion and identify historical verified records absent from a complete source inventory; highlight conflicts without changing backup semantics.
+- Add telemetry, metrics, update progress, hierarchy and isolated Windows updater integration regressions; provide a two-client SMB lock probe. The physical NAS validation remains a real two-computer test.
+- No changes to the runtime distribution policy, SHA-256 verification, checkpoint format or write authorization.
+
 ## 1.4.4
 
 - Automatically provision the official, Authenticode-validated Microsoft Visual C++ x64 runtime if required, without bundling its binaries or forcing a reboot.
