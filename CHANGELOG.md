@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.7 — Legacy SMB telemetry and native table selection
+
+- Recover read-only heartbeat and inventory on legacy Windows SMB paths when handle-based `lstat()` fails with invalid-handle or unsupported-operation errors. Consult Win32 file attributes as an alternative, reject reparse points, and retry transient read failures. Keep all writer, manifest, checkpoint and exclusive-lock safeguards unchanged.
+- Keep a fresh heartbeat timestamp visible even when the full inventory is slightly newer; report an indeterminate lock probe explicitly rather than claiming confirmed activity.
+- Restore native Fusion row selection, clear selection when clicking outside a row or leaving the application, and prevent refresh from reviving a cleared selection. Folder rows use 28/24/20 logical-pixel minimums by depth, without changing native column sizing.
+- Remove the explicit Qt display-name suffix from the window title; retain the executable product metadata and updater.
+
 ## 1.4.6 — Remote telemetry, ETA and desktop polish
 
 - Restore per-cell selection and native progress-cell painting; retain selected columns through refreshes, use taller first and second folder levels, and soften inactive selection using the Windows accent.

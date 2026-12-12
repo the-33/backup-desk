@@ -5,7 +5,7 @@ from html import escape
 from dataclasses import replace
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
-from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile, QFileInfo, QSettings, QRect, QSize, QItemSelectionModel
+from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile, QFileInfo, QSettings, QRect, QSize, QItemSelectionModel, QEvent
 from PySide6.QtGui import QIcon, QCloseEvent, QAction, QPixmap, QPainter, QColor, QPen, QPalette, QImage
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QComboBox,QSpinBox,QFileDialog,QMessageBox,QProgressBar,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QSystemTrayIcon,QMenu,QCheckBox,QPlainTextEdit,QAbstractItemView,QGroupBox,QInputDialog,QStyle,QSplitter,QScrollArea,QFileIconProvider,QStyledItemDelegate,QStyleOptionProgressBar,QSizePolicy,QStyleOptionViewItem,QWidgetAction,QFrame,QTreeWidget,QTreeWidgetItem)
 from .config import APP, DATA, LEGACY_DATA, Profile, load_settings, save_settings, set_autostart, autostart_enabled, atomic_json, read_json, local_client_id
@@ -145,32 +145,42 @@ class Worker:
         self.thread=threading.Thread(target=self.engine.run,name=f'backup-{p.id[:8]}',daemon=True); self.thread.start()
 
 
-class CellDelegate(QStyledItemDelegate):
-    """Keep the old Fusion table's accent selection, muted outside the view."""
+# Native Fusion selection and a global outside-click guard. Clear the active
+# selection without drawing a second, custom accent overlay.
+class TableSelectionGuard(QObject):
+    def __init__(self,view):
+        super().__init__(view);self.view=view
+        QApplication.instance().installEventFilter(self)
+
+    def eventFilter(self,watched,event):
+        view=self.view
+        kind=event.type()
+        if kind in (QEvent.Type.MouseButtonPress,QEvent.Type.NonClientAreaMouseButtonPress):
+            inside=(kind==QEvent.Type.MouseButtonPress and watched == view.viewport() and view.indexAt(event.position().toPoint()).isValid())
+            if not inside:view.clearSelection()
+        elif kind==QEvent.Type.ApplicationDeactivate or (kind==QEvent.Type.ApplicationStateChange and QApplication.applicationState()!=Qt.ApplicationState.ApplicationActive) or (kind==QEvent.Type.WindowDeactivate and watched == view.window()):
+            view.clearSelection()
+        return False
+
+
+def native_row_selection(view):
+    view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    view._selection_guard=TableSelectionGuard(view)
+
+
+class NativeRowDelegate(QStyledItemDelegate):
+    """Only the folder hierarchy changes size; native Fusion draws selection."""
     def sizeHint(self,option,index):
         hint=super().sizeHint(option,index)
         if isinstance(self.parent(),QTreeWidget):
-            depth=0;parent=index.parent()
-            while parent.isValid():depth+=1;parent=parent.parent()
-            hint.setHeight(max(hint.height(),24 if depth<2 else 20))
+            parent=index.parent()
+            height=28 if not parent.isValid() else 24 if not parent.parent().isValid() else 20
+            hint.setHeight(max(hint.height(),height))
         return hint
 
-    def initStyleOption(self,option,index):
-        super().initStyleOption(option,index)
-        view=self.parent()
-        if option.state & QStyle.StateFlag.State_Selected:
-            # The cell stays selected when the view loses focus. Use a solid
-            # blend over the native row color, not a row-wide opaque accent.
-            if not (view.hasFocus() or view.viewport().hasFocus()) or not view.window().isActiveWindow():
-                pal=QPalette(option.palette);roles=QPalette.ColorRole
-                accent=pal.color(roles.Highlight);base=pal.color(roles.AlternateBase if index.row()%2 and view.alternatingRowColors() else roles.Base)
-                color=blend_color(base,accent,.30)
-                pal.setColor(roles.Highlight,color);pal.setColor(roles.HighlightedText,pal.color(roles.Text))
-                option.palette=pal
-            option.showDecorationSelected=True
 
-
-class ProgressDelegate(CellDelegate):
+class ProgressDelegate(NativeRowDelegate):
     def paint(self,painter,option,index):
         value=index.data(Qt.ItemDataRole.UserRole)
         if value is None:
@@ -188,7 +198,7 @@ class ProgressDelegate(CellDelegate):
 
 def table(headers):
     w=QTableWidget(0,len(headers));w.setHorizontalHeaderLabels(headers);w.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    w.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems);w.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection);w.setAlternatingRowColors(True);w.verticalHeader().hide();w.verticalHeader().setDefaultSectionSize(24);w.setItemDelegate(CellDelegate(w))
+    native_row_selection(w);w.setAlternatingRowColors(True);w.verticalHeader().hide();w.verticalHeader().setDefaultSectionSize(24)
     h=w.horizontalHeader();h.setSectionResizeMode(QHeaderView.ResizeMode.Interactive);h.setSectionsMovable(True);h.setMinimumSectionSize(45);h.setStretchLastSection(False)
     widths=[240,110,110,100,170] if len(headers)==5 else [320,110,165,300]
     for i in range(len(headers)):w.setColumnWidth(i,widths[i])
@@ -200,7 +210,7 @@ def fill(w,rows):
     if getattr(w,'_rows',None)==rows:return
     w._rows=rows
     v=w.verticalScrollBar().value();h=w.horizontalScrollBar().value()
-    selected=w.currentItem();key=w.item(selected.row(),0).text() if selected and w.item(selected.row(),0) else None;column=selected.column() if selected else 0
+    selected=w.currentItem() if w.selectionModel().hasSelection() else None;key=w.item(selected.row(),0).text() if selected and w.item(selected.row(),0) else None;column=selected.column() if selected else 0
     w.setUpdatesEnabled(False)
     try:
         w.setRowCount(len(rows))
@@ -214,8 +224,9 @@ def fill(w,rows):
                     item.setData(Qt.ItemDataRole.UserRole,None);item.setText(str(value));item.setToolTip(str(value))
         if key is not None:
             match=next((i for i,row in enumerate(rows) if str(row[0])==key),None)
-            if match is not None:w.setCurrentCell(match,column)
+            if match is not None:w.setCurrentCell(match,column,QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
             else:w.selectionModel().clear()
+        else:w.clearSelection()
         w.verticalScrollBar().setValue(v);w.horizontalScrollBar().setValue(h)
     finally:w.setUpdatesEnabled(True)
 
@@ -224,9 +235,7 @@ def folder_tree():
     tree=QTreeWidget();tree.setColumnCount(6)
     tree.setHeaderLabels(['Carpeta','Verificado','Total','Archivos','Solo NAS','Progreso'])
     tree.setAlternatingRowColors(True);tree.setUniformRowHeights(False)
-    tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
-    tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-    tree.setAllColumnsShowFocus(False);tree.setItemDelegate(CellDelegate(tree))
+    native_row_selection(tree);tree.setItemDelegate(NativeRowDelegate(tree))
     tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
     tree.header().setSectionsMovable(True);tree.header().setMinimumSectionSize(45)
     for i,w in enumerate((255,110,110,90,80,150)):tree.setColumnWidth(i,w)
@@ -240,7 +249,7 @@ def fill_tree(tree,groups,profile,expanded):
     tree._rows=key
     v=tree.verticalScrollBar().value(); h=tree.horizontalScrollBar().value()
     same_profile=getattr(tree,'_profile',None)==profile
-    selected=tree.currentItem();selection=selected.data(0,Qt.ItemDataRole.UserRole) if same_profile and selected else None;column=max(0,tree.currentColumn())
+    selected=tree.currentItem() if tree.selectionModel().hasSelection() else None;selection=selected.data(0,Qt.ItemDataRole.UserRole) if same_profile and selected else None;column=max(0,tree.currentColumn())
     tree._profile=profile;tree.setUpdatesEnabled(False);tree.blockSignals(True)
     try:
         tree.clear();items={}
@@ -253,7 +262,8 @@ def fill_tree(tree,groups,profile,expanded):
             item.setData(5,Qt.ItemDataRole.UserRole,pct);items[path]=item
         for path,item in items.items():
             item.setExpanded(path in expanded if expanded is not None else '/' not in path)
-        if selection in items:tree.setCurrentItem(items[selection],column,QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        if selection in items:tree.setCurrentItem(items[selection],column,QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
+        else:tree.clearSelection()
         if same_profile:tree.verticalScrollBar().setValue(v);tree.horizontalScrollBar().setValue(h)
     finally:tree.blockSignals(False);tree.setUpdatesEnabled(True)
 
@@ -917,7 +927,7 @@ def apply_theme(app,theme):
 
 def main():
     DATA.mkdir(parents=True,exist_ok=True)
-    app=QApplication(sys.argv);app.setApplicationName(APP);app.setApplicationDisplayName(APP);app.setApplicationVersion(__version__);app.setWindowIcon(icon());app.setQuitOnLastWindowClosed(False)
+    app=QApplication(sys.argv);app.setApplicationName(APP);app.setApplicationVersion(__version__);app.setWindowIcon(icon());app.setQuitOnLastWindowClosed(False)
     lock=QLockFile(str(DATA/'app.lock'));lock.setStaleLockTime(0)
     if not lock.tryLock(0):QMessageBox.information(None,APP,'La aplicación ya está abierta. Búscala en la bandeja del sistema.');return 0
     legacy_lock=None

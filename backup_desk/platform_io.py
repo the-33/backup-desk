@@ -16,6 +16,8 @@ if WINDOWS:
     M = C.WinDLL('mpr', use_last_error=True)
     K.CreateFileW.argtypes = [W.LPCWSTR,W.DWORD,W.DWORD,W.LPVOID,W.DWORD,W.DWORD,W.HANDLE]
     K.CreateFileW.restype = W.HANDLE
+    K.GetFileAttributesW.argtypes = [W.LPCWSTR]
+    K.GetFileAttributesW.restype = W.DWORD
     K.CloseHandle.argtypes = [W.HANDLE]
     K.CloseHandle.restype = W.BOOL
     K.GetLogicalDrives.argtypes = []
@@ -160,6 +162,44 @@ def check_components(path: Path):
                 raise OSError(f'Enlace o punto de reanálisis no permitido: {p}')
         except FileNotFoundError:
             continue
+
+
+def telemetry_attributes(path: Path) -> int:
+    """Win32 attributes without opening a reparse-point handle (legacy SMB)."""
+    # Use the normal UNC spelling first, just as ordinary Windows clients do.
+    raw=os.path.abspath(os.fspath(path))
+    errors=[]
+    for name in dict.fromkeys((raw,long_path(path))):
+        attrs=K.GetFileAttributesW(name)
+        if attrs!=0xffffffff: return attrs
+        errors.append(C.get_last_error())
+    raise C.WinError(errors[0])
+
+
+def check_telemetry_components(path: Path):
+    """Read-only monitor path check; never relax the writer's path policy.
+
+    Some SMB implementations reject the handle-based lstat but return the
+    attributes using GetFileAttributesW. Refuse reparse points in either case.
+    Fail closed if neither method can establish the attributes.
+    """
+    for part in reversed((path,*path.parents)):
+        try:
+            linked=is_link(part)
+        except FileNotFoundError:
+            continue
+        except OSError as ex:
+            if not WINDOWS or (getattr(ex,'winerror',None) not in (1,6,50,87) and ex.errno!=22):
+                raise OSError(f'Comprobación de ruta {part}: {ex}') from ex
+            try:
+                linked=bool(telemetry_attributes(part)&0x400)
+            except FileNotFoundError:
+                continue
+            except OSError as fallback:
+                raise OSError(f'Atributos de ruta {part}: {ex}; alternativa Win32: {fallback}') from fallback
+        if linked:
+            raise OSError(f'Enlace o punto de reanálisis no permitido: {part}')
+
 
 def hardware_id(root: str) -> str:
     """Best effort physical device serial (some USB bridges don't expose it)."""

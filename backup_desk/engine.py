@@ -55,21 +55,28 @@ def digest(f, check, report=lambda n:None, block=None):
     return h.hexdigest(), n
 
 def read_telemetry(path):
-    # Readers of replaceable telemetry must permit DELETE sharing on Windows.
-    # Never use this reader for manifests, lock ownership or write authorization.
-    if not io.WINDOWS: return read_json(path)
+    # Only for replaceable, read-only status files. No manifest, checkpoint or
+    # lock operation uses the legacy SMB compatibility reader.
     import json
-    try:
-        with io.win_open(path,0x80000000,7,3,0x00200000 | 0x80,'rb') as f:
-            # Explicit reads avoid relying on a cached SMB file length.
-            return json.loads(b''.join(iter(lambda:f.read(256*1024), b'')).decode('utf-8'))
-    except (OSError, ValueError) as native_error:
-        # Older SMB servers may reject this open mode even for a normal file.
-        # Keep the working 1.4.4 reader as a short-lived, read-only fallback.
-        io.check_components(path)
-        try: return read_json(path)
-        except (OSError, ValueError) as fallback_error:
-            raise OSError(f'Lectura de estado: {native_error}; alternativa: {fallback_error}') from fallback_error
+    last_error=None
+    for attempt in range(3):
+        try:
+            io.check_telemetry_components(path)
+            if not io.WINDOWS: return read_json(path)
+            try:
+                with io.win_open(path,0x80000000,7,3,0x00200000 | 0x80,'rb') as f:
+                    return json.loads(b''.join(iter(lambda:f.read(256*1024), b'')).decode('utf-8'))
+            except (OSError,ValueError) as native_error:
+                # Revalidate with the compatible attribute check before using
+                # the ordinary reader. A short read may contend with replacement.
+                io.check_telemetry_components(path)
+                try: return read_json(path)
+                except (OSError,ValueError) as fallback_error:
+                    raise OSError(f'Lectura de estado: {native_error}; alternativa: {fallback_error}') from fallback_error
+        except (OSError,ValueError) as ex:
+            last_error=ex
+            if attempt<2: time.sleep(.05*(attempt+1))
+    raise last_error
 
 
 def key(rel): return hashlib.sha256(rel.casefold().encode('utf-8')).hexdigest()
@@ -285,14 +292,14 @@ class Engine:
         reported=False; errors=[]; fresh_inventory=False
         if remote:
             try:
-                io.check_components(self.store.meta/'project.json')
+                io.check_telemetry_components(self.store.meta/'project.json')
                 marker=read_json(self.store.meta/'project.json')
                 if marker==self.profile.identity:
                     online=True
                     r=None; a=None
                     for name,path in (('heartbeat',self.store.activity),('inventory',self.store.snapshot)):
                         try:
-                            io.check_components(path); value=read_telemetry(path)
+                            value=read_telemetry(path)
                             if isinstance(value,dict) and value.get('schema')==1:
                                 if name=='inventory': r=value
                                 else: a=value
@@ -309,6 +316,7 @@ class Engine:
                     heartbeat_used=False
                     if a is not None:
                         heartbeat_recent=self._recent_telemetry('heartbeat',a)
+                        if heartbeat_recent: d['heartbeat_time']=a.get('time',0)
                         # An older heartbeat must not override a terminal status
                         # written by its same session, or a more recent inventory.
                         same_session=r is not None and all(a.get(k)==r.get(k) for k in ('session','host','client_id'))
@@ -325,7 +333,9 @@ class Engine:
                     remote_id=d.get('client_id')
                     same_host=(remote_id==self.client_id if remote_id and self.client_id else str(d.get('host','')).casefold()==socket.gethostname().casefold())
                     reported=recent and not same_host and bool(d.get('host'))
-                    if recent: lock_state=True if lock_busy else io.project_lock_held(self.store.meta/'lock')
+                    if recent:
+                        lock_state=True if lock_busy else io.project_lock_held(self.store.meta/'lock')
+                        if lock_state is None: errors.append('Bloqueo SMB: comprobación no disponible')
                     live=reported and lock_state is True
                 else: errors.append('La identidad del respaldo no coincide o aún no está inicializado')
             except (OSError,ValueError,TypeError) as ex:

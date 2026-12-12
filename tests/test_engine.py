@@ -649,3 +649,57 @@ def test_remote_publication_failure_announced_without_losing_last_inventory(proj
             assert d['remote_active'] and d['inventory_lagging'] and d['verified']==4
             assert 'test SMB rename contention' in d['monitor_error']
         writer.lease=None
+
+
+
+def test_legacy_smb_lstat_failure_does_not_hide_remote_telemetry(project,monkeypatch):
+    from contextlib import contextmanager
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    legacy=writer.store.dest/'.rodaje-backup'
+    writer.store.meta.rename(legacy);writer.store.set_meta(legacy)
+    now=time.time();snapshot=read_json(writer.store.snapshot)
+    snapshot.update(phase='Verificando temporal NAS',time=now,host='PC-WRITER',client_id='writer',current={'phase':'Verificando temporal NAS','file':'clip','bytes':2,'total':4,'speed':1},rates={'read':{'rate':1,'last':1,'time':now}},estimated_seconds=2)
+    eng.atomic_json(writer.store.snapshot,snapshot)
+    eng.atomic_json(writer.store.activity,{**snapshot,'time':now-1})
+    real_is_link=io.is_link;native_errors=[];attribute_checks=[]
+    def invalid_handle(path):
+        if path.name in ('status.json','activity.json'):
+            ex=OSError(22,'Invalid handle');ex.winerror=6;raise ex
+        return real_is_link(path)
+    def attributes(path):
+        attribute_checks.append(path.name);return 0x80
+    @contextmanager
+    def unsupported(*args):
+        native_errors.append(args[0].name);raise OSError(22,'Invalid handle')
+        yield
+    monkeypatch.setattr(io,'WINDOWS',True)
+    monkeypatch.setattr(io,'is_link',invalid_handle)
+    monkeypatch.setattr(io,'telemetry_attributes',attributes)
+    monkeypatch.setattr(io,'win_open',unsupported)
+    monkeypatch.setattr(io,'project_lock_held',lambda _:True)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    reader.observe_without_disk();d=events[-1]
+    assert d['remote_active'] and d['inventory_read_ok'] and not d['stale']
+    assert d['current']==snapshot['current'] and d['rates']==snapshot['rates']
+    assert d['heartbeat_time']==now-1 and d['estimated_seconds']==2
+    assert set(attribute_checks)==set(native_errors)=={'status.json','activity.json'}
+    with pytest.raises(OSError,match='Invalid handle'):io.check_components(writer.store.activity)
+    monkeypatch.setattr(io,'project_lock_held',lambda _:None)
+    reader.observe_without_disk();d=events[-1]
+    assert d['remote_reported'] and not d['remote_active'] and 'Bloqueo SMB' in d['monitor_error']
+
+
+def test_telemetry_attribute_fallback_refuses_reparse_and_unknown(tmp_path,monkeypatch):
+    path=tmp_path/'activity.json';eng.atomic_json(path,{'schema':1})
+    real_is_link=io.is_link
+    def invalid_handle(part):
+        if part==path:
+            ex=OSError(22,'Invalid handle');ex.winerror=6;raise ex
+        return real_is_link(part)
+    monkeypatch.setattr(io,'WINDOWS',True)
+    monkeypatch.setattr(io,'is_link',invalid_handle)
+    monkeypatch.setattr(io,'telemetry_attributes',lambda _:0x400)
+    with pytest.raises(OSError,match='reanálisis'):eng.read_telemetry(path)
+    def unavailable(_):raise OSError('Attributes unavailable')
+    monkeypatch.setattr(io,'telemetry_attributes',unavailable)
+    with pytest.raises(OSError,match='Atributos de ruta'):eng.read_telemetry(path)

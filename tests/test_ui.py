@@ -213,35 +213,54 @@ def test_deep_tree_expansion_preserved(app):
     tree.close()
 
 
-def test_cell_selection_height_and_accent_survive_refresh(app,monkeypatch):
-    from PySide6.QtWidgets import QAbstractItemView,QStyle,QStyleOptionViewItem
+def test_native_row_selection_height_and_outside_click(app,monkeypatch):
+    from PySide6.QtCore import QEvent, QPoint
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QAbstractItemView,QWidget,QVBoxLayout,QPushButton,QStyledItemDelegate
     monkeypatch.setattr(ui,'windows_accent',lambda:QColor('#ed0091'))
     ui.apply_theme(app,'Oscuro')
-    tree=ui.folder_tree()
+    parent=QWidget();layout=QVBoxLayout(parent);tree=ui.folder_tree();layout.addWidget(tree)
+    button=QPushButton('Outside table');layout.addWidget(button)
     groups=[{'path':path,'verified':1,'bytes':2,'done':1,'files':2,'nas_only':0} for path in ('A','A/B','A/B/C')]
     ui.fill_tree(tree,groups,'profile',{'A','A/B'})
-    assert tree.selectionBehavior()==QAbstractItemView.SelectionBehavior.SelectItems
+    parent.resize(1000,400);parent.show();app.processEvents()
+    assert tree.selectionBehavior()==QAbstractItemView.SelectionBehavior.SelectRows
+    assert isinstance(tree.itemDelegate(),QStyledItemDelegate)
+    assert type(tree.itemDelegate()).paint is QStyledItemDelegate.paint
     root=tree.topLevelItem(0);child=root.child(0);deep=child.child(0)
-    delegate=tree.itemDelegate()
-    opt=QStyleOptionViewItem();opt.initFrom(tree)
-    assert delegate.sizeHint(opt,tree.indexFromItem(root,0)).height()>=24
-    assert delegate.sizeHint(opt,tree.indexFromItem(child,0)).height()>=24
-    assert delegate.sizeHint(opt,tree.indexFromItem(deep,0)).height()>=20
+    heights=[tree.visualItemRect(item).height() for item in (root,child,deep)]
+    assert heights[0]>=28 and heights[1]>=24 and heights[2]>=20
+    assert heights[0]>heights[1]>heights[2]
     tree.setCurrentItem(child,2)
-    assert len(tree.selectionModel().selectedIndexes())==1
-    assert tree.selectionModel().selectedIndexes()[0].column()==2
-    tree.clearFocus()
-    index=tree.indexFromItem(child,2)
-    opt=QStyleOptionViewItem();opt.initFrom(tree);opt.state|=QStyle.StateFlag.State_Selected
-    delegate.initStyleOption(opt,index)
-    assert opt.palette.color(QPalette.ColorRole.Highlight).name()==ui.blend_color(tree.palette().color(QPalette.ColorRole.Base),QColor('#ed0091'),.30).name()
+    assert len(tree.selectionModel().selectedIndexes())==6
     ui.fill_tree(tree,[{**g,'verified':2} for g in groups],'profile',{'A','A/B'})
     assert tree.currentColumn()==2 and tree.currentItem().data(0,Qt.ItemDataRole.UserRole)=='A/B'
-    assert len(tree.selectionModel().selectedIndexes())==1
-    tree.close()
+    assert len(tree.selectionModel().selectedIndexes())==6
+    QTest.mouseClick(tree.viewport(),Qt.MouseButton.LeftButton,pos=QPoint(100,tree.viewport().height()-4))
+    assert not tree.selectionModel().hasSelection()
+    ui.fill_tree(tree,groups,'profile',{'A','A/B'})
+    assert not tree.selectionModel().hasSelection()
+    tree.setCurrentItem(tree.topLevelItem(0),0)
+    QTest.mouseClick(button,Qt.MouseButton.LeftButton)
+    assert not tree.selectionModel().hasSelection()
+    tree.setCurrentItem(tree.topLevelItem(0),0)
+    QApplication.sendEvent(parent,QEvent(QEvent.Type.WindowDeactivate))
+    assert not tree.selectionModel().hasSelection()
+    parent.close()
+
+
+def test_table_row_selection_refresh_and_blank_click(app):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
     table=ui.table(['Archivo','Tamaño','Estado','Detalle'])
-    ui.fill(table,[('a','1','Pendiente',''),('b','2','Verificado','')]);table.setCurrentCell(1,2)
-    ui.fill(table,[('b','2','Verificado',''),('a','1','Pendiente','')])
+    table.resize(1000,300);table.show();app.processEvents()
+    rows=[('a','1','Pendiente',''),('b','2','Verificado','')]
+    ui.fill(table,rows);table.setCurrentCell(1,2)
+    ui.fill(table,rows[::-1])
     assert table.currentRow()==0 and table.currentColumn()==2
-    assert len(table.selectionModel().selectedIndexes())==1
+    assert len(table.selectionModel().selectedIndexes())==4
+    QTest.mouseClick(table.viewport(),Qt.MouseButton.LeftButton,pos=QPoint(100,table.viewport().height()-4))
+    assert not table.selectionModel().hasSelection()
+    ui.fill(table,rows)
+    assert not table.selectionModel().hasSelection()
     table.close()

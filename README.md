@@ -107,6 +107,8 @@ The local device probe and source discovery run separately from SMB I/O. Windows
 
 Each reconciliation reads the existing manifests once, groups read-only destination metadata by directory and drains the eligible queue without the former 15-second scan deadline. Complete local discovery observations may extend the queue between files; new and changed files still wait for stability and undergo fresh source, destination and handle checks. While idle, periodic full reconciliations remain necessary to detect destination changes, errors, empty directories and manifest changes. An up-to-date profile normally reconciles again within 60 seconds or sooner when local files change. Initial reconciliation of a very large manifest catalog may still be slow on high-latency SMB. No shared inventory or heartbeat grants permission to overwrite or publish a file.
 
+Starting with 1.4.7, the read-only monitor can fall back to Windows file attributes when a legacy SMB server rejects the handle-based path check. It still rejects reparse points and does not change write authorization. A reported writer is only marked confirmed when the exclusive lock probe indicates occupancy. The monitor footer distinguishes heartbeat, inventory and lock-probe diagnostics.
+
 The compact heartbeat is best-effort telemetry while the writer holds the existing exclusive project lock. The full status remains compatible with 1.4.0/1.4.1. Older observers do not read the compact heartbeat. Logs include the duration of successful reconciliations and the scan UI reports examined files rather than an invented percentage.
 
 ## Safety model and limitations
