@@ -10,10 +10,12 @@ from . import platform_io as io
 from .checkpoints import Journal, write_all, flush
 from .metrics import TransferMetrics, estimate_info
 from .priorities import queue_order
-from .policy import Policy, identity_matches, load_policy
+from .policy import Policy, identity_matches, load_policy, policy_revision
 from .ignore_rules import IgnoreRules
 from .reconciliation import plan_reconciliation, record_size
 from .moves import MoveExecutor, MoveBlocked
+from .actions import ActionExecutor, decision_path, token_for
+from dataclasses import asdict
 from .telemetry import Observation, PollSlot, LatestPublisher
 from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
 
@@ -202,7 +204,7 @@ class Engine:
         self.metrics=TransferMetrics(initial_metrics); self.directories=set(); self.last_estimate=None; self.last_estimate_missing=[]; self._published_inventory_time=0.; self._inventory_publish_error=""; self._remote_observations={}
         self.scan_count=0; self.scan_started=0.; self.scan_duration=0.; self._activity={}; self._running=False; self._merged_at=0.; self.local_probe=None; self.wake_discovery=threading.Event(); self._scan_previous=None; self._observer_error=None
         self._poll_slots={}; self._remote_cache={}; self._publisher=None; self._observer_epoch=0; self._reconciling=False; self._writer_blocked_until=0.; self._monitor_reads={}; self._monitor_success={}
-        self.policy=Policy(); self.excluded=set(); self.reconciliation={}; self._move_digests={}; self._needs_reconciliation=False
+        self.action_rows={}; self.policy=Policy(); self.policy_revision="legacy"; self.excluded=set(); self.reconciliation={}; self._move_digests={}; self._needs_reconciliation=False
         self.block=profile.transfer_block_mib*1024*1024 if profile.transfer_block_mib else BLOCK
     def check(self):
         if self.stop.is_set() or self.paused.is_set(): raise Interrupted()
@@ -229,12 +231,16 @@ class Engine:
         result={'schema':1,'project':self.profile.name,'phase':self.phase,'message':self.message,'host':socket.gethostname(),'time':time.time(),'scan_time':self.last_scan,'source':str(self.source or ''),'destination':str(self.profile.destination),'files':len(entries),'complete':complete,'bytes':total,'verified':verified,'conflicts':conflicts,'states':states,'groups':sorted(groups.values(),key=lambda g:g['path'].casefold()),'group_schema':2,'current':dict(self.current),'errors':self.scan_errors[:100],'rows':[vars(e).copy() for e in entries],'backups':list((self.store.catalog or {}).values()),'session':self.session,'client_id':self.client_id,'shared':False,'nas_online':True if self.lease else None,'scan_count':self.scan_count,'scan_duration':self.scan_duration,'scan_elapsed':time.monotonic()-self.scan_started if self.scan_started else 0,'rates':self.metrics.rates.copy(),'source_inventory_complete':bool(self.source and self.last_scan and not self.scan_errors),'inventory_time':time.time()}
         result['excluded_paths']=sorted(self.excluded,key=str.casefold)
         result['reconciliation']=self.reconciliation
+        result['conflict_rows']=list(self.action_rows.values())
+        result['policy']=asdict(self.policy)
+        result['policy_revision']=self.policy_revision
         if self._needs_reconciliation or self.reconciliation.get('complete') is False or (discovery and discovery[0]==str(self.source) and discovery[1]>self.last_scan and {e.rel.casefold():e.sig for e in self.entries}!={k:e.sig for k,e in discovery[2].items()}):
             result['source_inventory_complete']=False
             result['reconciliation']={'complete':False}
+            result['conflict_rows']=[]
         if self._scan_previous is not None:
             # This is presentation only, never input to queue or verification.
-            for k in ('files','complete','bytes','verified','conflicts','states','groups','rows','backups','scan_time','inventory_time','source_inventory_complete','excluded_paths','reconciliation'):
+            for k in ('files','complete','bytes','verified','conflicts','states','groups','rows','backups','scan_time','inventory_time','source_inventory_complete','excluded_paths','reconciliation','conflict_rows','policy','policy_revision'):
                 if k in self._scan_previous: result[k]=self._scan_previous[k]
             result['group_schema']=self._scan_previous.get('group_schema',1)
             result['inventory_time']=self._scan_previous.get('inventory_time',self._scan_previous.get('time',0))
@@ -629,6 +635,71 @@ class Engine:
         done_paths={x['new'].casefold() for x in completed}
         self.reconciliation['modified']=[p for p in self.reconciliation['modified'] if p.casefold() not in done_paths]
 
+    def _apply_policies(self):
+        self.action_rows={}
+        if not self.reconciliation.get('complete'): return
+        executor=ActionExecutor(self)
+        self._prune_decisions()
+        for rel in self.reconciliation['deleted']:
+            record=(self.store.catalog or {}).get(rel.casefold())
+            if record is None: continue
+            row=executor.decision('deleted',rel,record,None)
+            if row['action']=='keep':
+                if row['editable']: continue  # explicit manual resolution
+                row['state']='kept'
+            elif row['action']=='delete':
+                try: executor.delete(rel,record)
+                except MoveBlocked as ex: row.update(state='blocked',error=str(ex))
+                else: continue
+            self.action_rows[rel.casefold()]=row
+        for e in self.entries:
+            record=(self.store.catalog or {}).get(e.rel.casefold())
+            if not record or (record.get('source')==e.sig and not record.get('conflict')): continue
+            if e.state.startswith('Movimiento'): continue
+            row=executor.decision('modified',e.rel,record,e.sig)
+            if row['action']=='keep' and row['editable']:
+                if e.state!='Conflicto respaldado': e.state='Conflicto conservado'; e.detail='Decisión manual: conservar original'
+                continue
+            if row['action']=='pending' and e.state=='Conflicto respaldado':
+                # Already verified variant: the pending decision must not erase
+                # its verification status or trigger another transfer.
+                e.detail='Versión respaldada; pendiente de decisión'
+            elif row['action']=='replace' and e.state=='Conflicto respaldado':
+                e.state='Pendiente'
+            elif row['action']=='keep_both' and e.state=='Conflicto respaldado':
+                row['state']='kept'
+                if row['editable']: continue
+            self.action_rows[e.rel.casefold()]=row
+
+    def _prune_decisions(self):
+        # A decision is for a particular observed discrepancy, not permission
+        # to act on a future disappearance after the file has reappeared.
+        directory=self.store.meta/'decisions'; io.check_components(directory)
+        present={e.rel.casefold():e for e in self.entries}
+        deleted={p.casefold() for p in self.reconciliation['deleted']}
+        for path in directory.glob('*.json'):
+            self.scan_check(); io.check_components(path); d=read_json(path)
+            if not isinstance(d,dict) or not isinstance(d.get('rel'),str) or decision_path(self.store,d['rel'])!=path or d.get('kind') not in ('deleted','modified'):
+                raise ValueError('Decisión persistente incompatible')
+            rel=d['rel']; k=rel.casefold(); record=(self.store.catalog or {}).get(k); e=present.get(k)
+            valid=(d['kind']=='deleted' and k in deleted and record is not None) or (d['kind']=='modified' and e is not None and (record is None or record.get('source')!=e.sig or record.get('conflict')))
+            source=e.sig if d['kind']=='modified' and e is not None else None
+            if not valid or d.get('token')!=token_for(d['kind'],rel,record,source,self.policy,self.policy_revision):
+                self.lease.check(force=True); path.unlink()
+
+    def _record_conflict_result(self,e,record,action,manual):
+        k=e.rel.casefold()
+        if manual:
+            # Bind resolution to the new manifest, not just its former token.
+            path=decision_path(self.store,e.rel); io.check_components(path)
+            if action=='keep_both' and record.get('conflict'):
+                self.lease.check(force=True)
+                atomic_json(path,{'schema':1,'rel':e.rel,'kind':'modified','token':token_for('modified',e.rel,record,e.sig,self.policy,self.policy_revision),'action':action},before_replace=lambda:self.lease.check(force=True))
+            self.action_rows.pop(k,None)
+        elif record.get('conflict'):
+            row=ActionExecutor(self).decision('modified',e.rel,record,e.sig); row['state']='kept'; self.action_rows[k]=row
+        else: self.action_rows.pop(k,None)
+
     def progress(self,e,phase,n,start,initial=0):
         token=(e.rel,phase,start)
         now=time.monotonic()
@@ -796,28 +867,43 @@ class Engine:
             io.check_source_handle(src,self.profile.volume_id)
             if signature(os.fstat(src.fileno()))!=e.sig: raise Changed('El origen cambió desde el escaneo')
             sha=None; conflict=False; record=self.store.get(e.rel)
-            # For audit use recorded target first if it belongs to current signature.
-            if record and record.get('source')==e.sig and record.get('conflict'):
-                variant=self.store.target(e.rel,record)
-                ok,sha=self.verify_existing(e,src,variant)
-                if ok:
-                    self.check(); self.lease.check(force=True); self.store.save(e,variant,sha,True); e.state='Conflicto respaldado'; e.detail=str(variant); return
+            executor=ActionExecutor(self)
+            # Always check the primary first. A cached conflict version may
+            # now need promotion under a different shared policy.
             if no_link_file(final):
                 ok,sha=self.verify_existing(e,src,final,sha)
                 if ok:
-                    self.check(); self.lease.check(force=True); self.store.save(e,final,sha); e.state='Verificado'; return
+                    self.check(); self.lease.check(force=True); self.store.save(e,final,sha,before_replace=lambda:self.lease.check(force=True)); e.state='Verificado'; self.action_rows.pop(e.rel.casefold(),None); return
                 conflict=True
                 if sha is None: raise Changed('No se pudo identificar el nuevo contenido')
-                final=self.store.conflicts/key(e.rel)/sha/Path(e.rel).name
-                io.check_components(final)
-                if no_link_file(final):
-                    ok,sha=self.verify_existing(e,src,final,sha)
+                row=executor.decision('modified',e.rel,record,e.sig)
+                self.action_rows[e.rel.casefold()]=row
+                action=row['action']; manual=row['editable']
+                if action=='pending': e.state='Conflicto pendiente'; e.detail='Pendiente de decisión'; return
+                if action=='keep': e.state='Conflicto conservado'; e.detail='Decisión manual'; self.action_rows.pop(e.rel.casefold(),None); return
+                if action=='replace' and record is None:
+                    e.state='Conflicto pendiente'; e.detail='Destino sin manifiesto; no se sobrescribe'; row.update(state='blocked',error=e.detail); return
+                if action=='replace' and not self.reconciliation.get('complete'):
+                    e.state='Conflicto pendiente'; e.detail='Se requiere un escaneo completo'; return
+                variant=self.store.conflicts/key(e.rel)/sha/Path(e.rel).name
+                io.check_components(variant)
+                if no_link_file(variant):
+                    ok,sha=self.verify_existing(e,src,variant,sha)
                     if not ok: raise OSError('La copia de conflicto existente no coincide; intervención manual necesaria')
-                    self.check(); self.lease.check(force=True); self.store.save(e,final,sha,True); e.state='Conflicto respaldado'; e.detail=str(final); return
+                else: sha=self.copy_file(e,src,variant,sha)
+                self.check(); self.lease.check(force=True)
+                if signature(os.fstat(src.fileno()))!=e.sig: raise Changed('El origen cambió')
+                if action=='replace':
+                    try: executor.replace(e,record,variant,sha)
+                    except MoveBlocked as ex:
+                        row.update(state='blocked',error=str(ex)); e.state='Conflicto pendiente'; e.detail=str(ex); return
+                    e.state='Verificado'; e.detail=''; self.action_rows.pop(e.rel.casefold(),None); return
+                record=self.store.save(e,variant,sha,True,before_replace=lambda:self.lease.check(force=True))
+                e.state='Conflicto respaldado'; e.detail=str(variant); self._record_conflict_result(e,record,action,manual); return
             sha=self.copy_file(e,src,final,sha)
             self.progress(e,'Registrando verificación',e.size,time.monotonic(),e.size)
-            self.lease.check(force=True); self.store.save(e,final,sha,conflict)
-            e.state='Conflicto respaldado' if conflict else 'Verificado'; e.detail=str(final) if conflict else ''
+            self.lease.check(force=True); self.store.save(e,final,sha,before_replace=lambda:self.lease.check(force=True))
+            e.state='Verificado'; e.detail=''; self.action_rows.pop(e.rel.casefold(),None)
     def cycle(self):
         if self.stop.is_set(): return
         # Probe the local volume before any network I/O; it is only a candidate
@@ -842,7 +928,7 @@ class Engine:
             if self.required_hardware and (len(self.required_hardware)!=64 or any(c not in '0123456789abcdef' for c in self.required_hardware)): raise ValueError('Identidad física compartida no válida')
             self.source=self.profile.resolve(self.required_hardware) if self.required_hardware else self.profile.resolve()
             if str(self.source)!=self._last_source:
-                self.seen.clear(); self.store.catalog=None; self.discovery=None; self._merged_at=0.; self._last_source=str(self.source); self.last_scan=0.; self.directories=set(); self.excluded.clear(); self.reconciliation={}; self._move_digests.clear(); self._needs_reconciliation=False
+                self.seen.clear(); self.store.catalog=None; self.discovery=None; self._merged_at=0.; self._last_source=str(self.source); self.last_scan=0.; self.directories=set(); self.excluded.clear(); self.reconciliation={}; self.action_rows={}; self._move_digests.clear(); self._needs_reconciliation=False
             if self.paused.is_set(): self.seen.clear(); self.idle('Pausado','Pausa manual. No se iniciarán transferencias.'); return
             if self.source is None: self.idle('Esperando disco','Conecta el volumen y la carpeta de origen registrados.'); return
             src=self.source.resolve(); dst=self.profile.destination.resolve()
@@ -861,9 +947,9 @@ class Engine:
                     if saved is None: atomic_json(marker,self.profile.identity)
                     elif not identity_matches(self.profile.identity,saved): raise ValueError('El destino ya está asociado a otro disco/carpeta. No se sobrescribirá.')
                     policy=load_policy(self.store.meta,saved or self.profile.identity,self.profile.identity)
-                    if policy.modified!='keep_both' or policy.deleted=='delete': raise ValueError('Política pendiente de soporte transaccional en esta compilación de desarrollo')
-                    if policy!=self.policy:
-                        self.policy=policy; self.discovery=None; self.seen.clear(); self._move_digests.clear()
+                    revision=policy_revision(saved or self.profile.identity)
+                    if policy!=self.policy or revision!=self.policy_revision:
+                        self.policy=policy; self.policy_revision=revision; self.discovery=None; self.seen.clear(); self._move_digests.clear()
                     disk=read_json(disk_path,{})
                     bound=(disk or {}).get('hardware_id','')
                     if bound and bound!=self.required_hardware: raise ValueError('Ha cambiado la identidad compartida del disco; se volverá a detectar')
@@ -886,9 +972,11 @@ class Engine:
                             self.message=f'Cargando manifiestos NAS · {manifest_count} examinados'; self.update()
                         self.store.load_catalog(manifest_progress)
                         MoveExecutor(self).recover()
+                        ActionExecutor(self).recover()
                         if self.audit.is_set(): self.audit.clear(); self.audit_mode=True
                         self.message='Buscando archivos nuevos o modificados'; self.update(force=True); self.scan()
                         self._execute_moves()
+                        self._apply_policies()
                         self.scan_duration=time.monotonic()-self.scan_started; self.scan_started=0.; self._scan_previous=None; self._reconciling=False
                         LOG.info('Escaneo %s: %s archivos en %.2f s',self.profile.name,self.scan_count,self.scan_duration)
                         self.phase='Preparado'; self.message='Procesando cola de archivos'; self.update(force=True,publish=True)
@@ -931,7 +1019,7 @@ class Engine:
         self._merged_at=d[1]
         known={e.rel.casefold():e for e in self.entries}
         changed={k:e.sig for k,e in known.items()}!={k:e.sig for k,e in d[2].items()}
-        if changed and (self.policy.bckignore or self.policy.respect_gitignore):
+        if changed and (self.policy.bckignore or self.policy.respect_gitignore or self.policy.modified!='keep_both' or self.policy.deleted!='ask' or self.action_rows):
             self._needs_reconciliation=True; return False
         if changed and self.policy.detect_moves:
             missing_sizes={record_size(r) for k,r in (self.store.catalog or {}).items() if k not in d[2]}

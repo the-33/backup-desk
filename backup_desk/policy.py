@@ -2,7 +2,7 @@
 
 The project marker is the atomic commit point. Older clients compare schema-1
 markers exactly and refuse to write when a project has opted into schema 2.
-This module does not execute destructive file policies.
+The policy revision invalidates stale decisions across policy changes.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -62,13 +62,22 @@ def load_policy(meta, marker, identity):
     if marker['schema']==1:
         return Policy()
     p=marker['policy']
-    if not isinstance(p,dict) or set(p)!= {'modified','deleted','detect_moves','respect_gitignore','rules_sha256'}:
+    fields={'modified','deleted','detect_moves','respect_gitignore','rules_sha256'}
+    if not isinstance(p,dict) or set(p) not in (fields,fields|{'revision'}):
         raise ValueError('Política compartida incompatible')
+    policy_revision(marker)
     sha=p['rules_sha256']
     return Policy(p['modified'],p['deleted'],p['detect_moves'],p['respect_gitignore'],_read_blob(_rule_path(meta,sha),sha)).validate()
 
 
-def save_policy(meta, identity, policy, check, expected):
+def policy_revision(marker):
+    value=marker.get('policy',{}).get('revision','legacy')
+    if value!='legacy' and (not isinstance(value,str) or len(value)!=32 or any(c not in '0123456789abcdef' for c in value)):
+        raise ValueError('Revisión de política inválida')
+    return value
+
+
+def save_policy(meta, identity, policy, check, expected, *, expected_revision=None):
     """Caller holds the exclusive project lease and passes a forced lease check.
 
     Compare-and-swap prevents editing an outdated policy. A failed commit leaves
@@ -77,8 +86,12 @@ def save_policy(meta, identity, policy, check, expected):
     policy.validate(); check()
     marker_path=meta/'project.json'; io.check_components(marker_path)
     current=read_json(marker_path)
-    if load_policy(meta,current,identity)!=expected:
+    if load_policy(meta,current,identity)!=expected or (expected_revision is not None and policy_revision(current)!=expected_revision):
         raise ValueError('La política ha cambiado en otro equipo; vuelve a abrirla')
+    for pending in (meta/'moves'/'pending.json',meta/'operations'/'pending.json'):
+        io.check_components(pending)
+        if pending.exists(): raise ValueError('Hay una operación pendiente de recuperar')
+    revision=policy_revision(current) if policy==expected else uuid.uuid4().hex
     data=policy.bckignore.encode('utf-8'); sha=hashlib.sha256(data).hexdigest(); path=_rule_path(meta,sha)
     io.check_components(path); path.parent.mkdir(parents=True,exist_ok=True); io.check_components(path)
     try:
@@ -95,5 +108,5 @@ def save_policy(meta, identity, policy, check, expected):
                 try: tmp.unlink(missing_ok=True)
                 except OSError: pass
     _read_blob(path,sha)
-    payload={'modified':policy.modified,'deleted':policy.deleted,'detect_moves':policy.detect_moves,'respect_gitignore':policy.respect_gitignore,'rules_sha256':sha}
+    payload={'modified':policy.modified,'deleted':policy.deleted,'detect_moves':policy.detect_moves,'respect_gitignore':policy.respect_gitignore,'rules_sha256':sha,'revision':revision}
     check(); atomic_json(marker_path,{**identity,'schema':2,'policy':payload},before_replace=check)

@@ -1,17 +1,21 @@
-# Backup Desk — 1.5.0, fase B (desarrollo)
+# Backup Desk — 1.5.0, fase C (desarrollo)
 
-Base obligatoria: parche 1.5.0-a validado. Versión interna todavía 1.4.10. No etiquetar ni distribuir esta compilación contra respaldos reales.
+Base obligatoria: 1.5.0-b validada en CI. Versión interna todavía 1.4.10. No etiquetar ni distribuir esta compilación; no ejecutar contra La Espiral.
 
-## Cambios
-- El motor ejecuta coincidencias únicas de movimientos históricos bajo bloqueo exclusivo, tras verificar SHA-256 del origen y del respaldo anterior; la publicación es sin sobrescritura y se comprueba el contenido en la nueva ruta.
-- Intención persistente `moves/pending.json` dentro de los metadatos del proyecto. Se recupera antes de escanear tras readquirir el bloqueo. Se registra primero el manifiesto nuevo y luego se retira el anterior; el historial queda en `moves/history/`.
-- En duplicados ya publicados, la copia redundante se traslada a `moves/duplicates/<id>/` (sin borrarla). El espacio ocupado no se recupera todavía. No tocar manualmente estos archivos ni los registros de intención.
-- Se conservan parciales y checkpoints antiguos, así como directorios vacíos. Los casos ambiguos, colisiones de contenido y manifiestos de versiones no se reconcilian automáticamente. No se cubren renombrados exclusivamente de mayúsculas/minúsculas en esta fase.
-- La primera operación migra el marcador del proyecto a esquema 2 antes de cambiar rutas; los clientes públicos antiguos no podrán escribir. No restaurar manualmente el esquema anterior.
-- No se habilitan todavía políticas destructivas de eliminación o sobrescritura ni la interfaz de decisiones. Sigue pendiente su implementación y validación conjunta.
+## Motor de políticas y conflictos
+- Eliminados: preguntar (predeterminado), conservar o eliminar automáticamente. Modificados: conservar ambas versiones (predeterminado), preguntar o sustituir. Reevalúa los manifiestos históricos tras un escaneo completo, después de reconciliar movimientos y exclusiones.
+- `conflict_rows` en el inventario compartido contiene ruta, tipo, acción, estado, editabilidad, tamaño, modificación y token. Las conservaciones automáticas permanecen visibles; las decisiones manuales resueltas se retiran. Los tokens incluyen revisión de política y manifiesto; las decisiones obsoletas se invalidan. Los cambios solo se aplican cuando el motor tiene acceso al origen y al bloqueo exclusivo.
+- API `submit_decision` requiere bloqueo exclusivo; registra intención, no ejecuta la acción por sí misma. `save_policy` admite revisión esperada para detectar edición concurrente. La fase D conectará las llamadas a la interfaz y organizará su ejecución sin bloquear Qt. No hay todavía un controlador de solicitudes desde un observador mientras otro equipo tenga el bloqueo.
+
+## Operaciones y límites
+- Para eliminación de un manifiesto normal, se comprueba la ausencia del origen y SHA-256 del respaldo, se persiste `operations/pending.json`, se traslada la copia a recuperación, se retira el manifiesto y se confirma el historial antes de retirar la copia de recuperación.
+- Para sustitución se verifica completamente la nueva versión antes de desplazar la anterior. Se comprueba el manifiesto nuevo y el contenido publicado; tras la confirmación del historial se retira el original de recuperación si está acreditado por el manifiesto. En variantes antiguas cuyo manifiesto solo acredita el archivo de conflicto, el original desplazado se conserva en `operations/recovery/` por seguridad. No se eliminan historiales de versiones preexistentes automáticamente.
+- Si un eliminado tiene un manifiesto de conflicto con varias versiones, o un destino a sustituir carece de manifiesto, se bloquea la operación y queda visible para revisión; no se destruye contenido sin acreditar. No se limpia todavía el conjunto de duplicados, parciales obsoletos, directorios vacíos ni los históricos de versiones.
+- Se recupera cualquier intención antes de un nuevo escaneo bajo una sesión nueva; las operaciones ya iniciadas deben completarse antes de editar la política. No se debe borrar manualmente el registro de intención. Marcador compartido schema 2 con revisión, incompatible con clientes públicos antiguos y con lectores de política de fases A/B anteriores.
+- Se conservan exclusión mutua, checkpoints y verificación independiente. Las pruebas de interrupción simulan fallos de software/E/S; no certifican recuperación ante pérdida eléctrica ni garantías de persistencia del servidor.
 
 ## Validación
-Pruebas locales Linux sobre la base reconstruida: 214 correctas, 2 omitidas por plataforma (Qt y Win32). Las pruebas de interrupción son simuladas; no certifican persistencia ante caída eléctrica ni comportamiento de una NAS real. Ejecutar pytest en Windows y CI. No usar la compilación de desarrollo en La Espiral.
+235 pruebas correctas y 2 omitidas por plataforma (Qt y Win32) en Linux, sobre la base reconstruida de los parches. 21 casos nuevos respecto a la fase B. Pendientes: Windows, CI, fase D (árbol, selección múltiple, editor y configuración), limpieza y validación integral antes de publicar.
 
 ## Aplicación
-Extraer en la raíz del repositorio sobre fase A. No hay nuevas dependencias. Ejecutar `python -X faulthandler -m pytest -q`, revisar diferencias y realizar commit/push únicamente tras las pruebas correctas.
+Extraer en la raíz sobre fase B. Sin dependencias nuevas. Ejecutar `python -X faulthandler -m pytest -q`; revisar y hacer commit/push tras pruebas correctas. No crear tag ni release aún.

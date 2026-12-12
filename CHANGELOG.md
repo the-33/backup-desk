@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased — 1.5.0 development, stage B
+## Unreleased — 1.5.0 development, stage C
+
+- Reevaluate missing and modified records under the current shared policy, including previously verified conflict variants. Keep automatically conserved discrepancies visible; bind explicit decisions to source signature, manifest and policy revision.
+- Add restartable delete and replacement transactions under the exclusive lease, with verified staging, persistent intent, recovery before scanning, manifest update and committed history before reclaiming old data. Never overwrite an untracked primary or delete an ambiguous legacy version history. Retain displaced legacy primaries lacking a historical checksum in recovery.
+- Expose conflict rows and a lease-bound decision submission API for the next UI stage. Do not distribute this development build; UI, multi-client decision scheduling, remaining legacy cleanup cases and actual Windows/SMB validation remain release gates.
+
+### Stage B
 
 - Execute unique, canonical, SHA-256-confirmed moves under the exclusive lease, using a persistent intent and no-replace namespace changes. Recover interrupted moves before normal scanning and transfer.
 - Reconcile already published duplicates by preserving redundant content in the internal recovery area, with a persistent history. Leave ambiguous matches, conflicting manifests and partials untouched.

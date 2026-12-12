@@ -1088,3 +1088,167 @@ def test_move_disabled_keeps_previous_path(project):
     ready(w)
     assert (p.destination/'old.mov').read_bytes()==(p.destination/'new.mov').read_bytes()==b'abc'
     assert not (w.store.meta/'moves/pending.json').exists()
+
+# Phase C: shared lifecycle policy and manual resolution, using real local files.
+def configure_policy(w, **changes):
+    from backup_desk.policy import load_policy,save_policy,policy_revision
+    with io.project_lock(w.store.meta/'lock') as lock:
+        lease=eng.Lease(lock); marker=read_json(w.store.meta/'project.json')
+        old=load_policy(w.store.meta,marker,w.profile.identity)
+        save_policy(w.store.meta,w.profile.identity,replace(old,**changes),lambda:lease.check(force=True),expected=old,expected_revision=policy_revision(marker))
+
+
+def choose_action(w,rel,action):
+    from backup_desk.actions import submit_decision
+    row=next(r for r in w.last_snapshot['conflict_rows'] if r['rel']==rel)
+    with io.project_lock(w.store.meta/'lock') as lock:
+        lease=eng.Lease(lock)
+        submit_decision(w.store,w.profile.identity,row,action,lambda:lease.check(force=True))
+    return row
+
+
+def test_deleted_retroactive_policy_transitions(project):
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    row=w.last_snapshot['conflict_rows'][0]; assert row['kind']=='deleted' and row['editable'] and row['action']=='pending'
+    configure_policy(w,deleted='keep'); w.cycle()
+    row=w.last_snapshot['conflict_rows'][0]; assert not row['editable'] and row['state']=='kept'
+    configure_policy(w,deleted='ask'); w.cycle(); assert w.last_snapshot['conflict_rows'][0]['editable']
+    configure_policy(w,deleted='delete'); w.cycle()
+    assert not (p.destination/'old.xml').exists() and w.store.get('old.xml') is None
+    assert not w.last_snapshot['conflict_rows'] and not (w.store.meta/'operations/pending.json').exists()
+    assert len(list((w.store.meta/'operations/history').glob('*.json')))==1
+
+
+def test_manual_keep_persistent_but_policy_revision_invalidates(project):
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    choose_action(w,'old.xml','keep'); other=new(p); other.cycle()
+    assert not other.last_snapshot['conflict_rows'] and (p.destination/'old.xml').exists()
+    configure_policy(other,deleted='keep'); other.cycle(); assert not other.last_snapshot['conflict_rows'][0]['editable']
+    configure_policy(other,deleted='ask'); other.cycle(); assert other.last_snapshot['conflict_rows'][0]['action']=='pending'
+
+
+def test_old_manual_delete_not_applied_after_source_reappears(project):
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    choose_action(w,'old.xml','delete'); put(src,'old.xml',b'new data'); ready(w)
+    assert (p.destination/'old.xml').read_bytes()==b'abc'
+    assert w.store.get('old.xml')['conflict']
+
+
+def test_delete_policy_does_not_remove_ignored_or_incomplete_scan(project):
+    src,_,p=project; f=put(src,'old.xml',b'abc'); g=put(src,'other.mov',b'different'); w=new(p); ready(w)
+    configure_policy(w,deleted='delete',bckignore='*.xml'); f.unlink(); g.unlink()
+    # A non-regular source prevents treating an incomplete scan as deletion.
+    try: (src/'link').symlink_to(src.parent/'missing')
+    except OSError: pytest.skip('Symlinks not available')
+    w.cycle(); assert (p.destination/'other.mov').exists()
+    (src/'link').unlink(); w.cycle(); assert not (p.destination/'other.mov').exists()
+    assert (p.destination/'old.xml').exists() and not w.last_snapshot['conflict_rows']
+
+
+def test_delete_policy_prioritizes_moves(project):
+    src,_,p=project; f=put(src,'old.mov',b'abc'); w=new(p); ready(w)
+    configure_policy(w,deleted='delete'); f.rename(src/'new.mov'); ready(w)
+    assert (p.destination/'new.mov').read_bytes()==b'abc' and not (p.destination/'old.mov').exists()
+    assert not list((w.store.meta/'operations/history').glob('*.json'))
+
+
+def test_replace_policy_retroactive_variant(project):
+    src,_,p=project; put(src,'x.mov',b'old'); w=new(p); ready(w); put(src,'x.mov',b'newer'); ready(w)
+    r=w.store.get('x.mov'); assert r['conflict']; assert w.last_snapshot['conflict_rows'][0]['state']=='kept'
+    configure_policy(w,modified='replace'); ready(w)
+    assert (p.destination/'x.mov').read_bytes()==b'newer' and not w.store.get('x.mov')['conflict']
+    assert not w.last_snapshot['conflict_rows'] and not (p.destination/r['target']).exists()
+
+
+def test_modified_manual_policy_and_both_resolution(project):
+    src,_,p=project; put(src,'x.mov',b'old'); w=new(p); ready(w)
+    configure_policy(w,modified='ask'); put(src,'x.mov',b'new data'); ready(w)
+    assert w.entries[0].state=='Conflicto pendiente' and w.last_snapshot['conflict_rows'][0]['editable']
+    choose_action(w,'x.mov','keep_both'); ready(w)
+    assert w.store.get('x.mov')['conflict'] and not w.last_snapshot['conflict_rows']
+    other=new(p); ready(other); assert not other.last_snapshot['conflict_rows']
+    configure_policy(other,modified='keep_both'); ready(other)
+    assert other.last_snapshot['conflict_rows'][0]['state']=='kept'
+
+
+def test_replace_refuses_untracked_primary(project):
+    src,_,p=project; put(src,'seed',b'a'); w=new(p); ready(w)
+    configure_policy(w,modified='replace'); put(src,'x.mov',b'new'); put(p.destination,'x.mov',b'unknown'); ready(w)
+    assert (p.destination/'x.mov').read_bytes()==b'unknown'
+    assert next(r for r in w.last_snapshot['conflict_rows'] if r['rel']=='x.mov')['state']=='blocked'
+
+
+@pytest.mark.parametrize('point',['stash','manifest','history','cleanup'])
+@pytest.mark.parametrize('kind',['delete','replace'])
+def test_lifecycle_recovery_after_interruption(project,monkeypatch,kind,point):
+    from backup_desk import actions
+    src,_,p=project; f=put(src,'x.mov',b'old'); w=new(p); ready(w)
+    if kind=='delete': f.unlink(); configure_policy(w,deleted='delete')
+    else: f.write_bytes(b'new data'); configure_policy(w,modified='replace'); w.cycle()
+    triggered=[]
+    with monkeypatch.context() as m:
+        if point=='stash':
+            orig=actions.io.publish_no_replace
+            def fail(a,b):
+                orig(a,b)
+                if 'recovery' in b.parts and not triggered: triggered.append(True); raise OSError('disconnect after stash')
+            m.setattr(actions.io,'publish_no_replace',fail)
+        elif point=='manifest':
+            orig=actions.atomic_json
+            def fail(path,data,**kw):
+                if path.parent.name=='history' and not triggered: triggered.append(True); raise OSError('disconnect before history')
+                return orig(path,data,**kw)
+            m.setattr(actions,'atomic_json',fail)
+        elif point=='history':
+            orig=actions.atomic_json
+            def fail(path,data,**kw):
+                orig(path,data,**kw)
+                if path.parent.name=='history' and not triggered: triggered.append(True); raise OSError('disconnect after history')
+            m.setattr(actions,'atomic_json',fail)
+        else:
+            orig=Path.unlink
+            def fail(path,*args,**kw):
+                orig(path,*args,**kw)
+                if 'recovery' in path.parts and not triggered: triggered.append(True); raise OSError('disconnect after cleanup')
+            m.setattr(Path,'unlink',fail)
+        if kind=='replace': w.seen={k:(s,time.monotonic()-100) for k,(s,t) in w.seen.items()}
+        w.cycle()
+    assert triggered and (w.store.meta/'operations/pending.json').exists()
+    other=new(p); ready(other)
+    assert not (w.store.meta/'operations/pending.json').exists()
+    if kind=='delete': assert not (p.destination/'x.mov').exists() and other.store.get('x.mov') is None
+    else: assert (p.destination/'x.mov').read_bytes()==b'new data' and not other.store.get('x.mov')['conflict']
+    assert len(list((w.store.meta/'operations/history').glob('*.json')))==1
+
+
+def test_manual_delete_executes_under_new_client(project):
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    choose_action(w,'old.xml','delete'); other=new(p); other.cycle()
+    assert not (p.destination/'old.xml').exists() and other.store.get('old.xml') is None
+    assert not other.last_snapshot['conflict_rows']
+
+
+def test_delete_refuses_changed_destination(project):
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    choose_action(w,'old.xml','delete'); put(p.destination,'old.xml',b'xyz'); w.cycle()
+    assert (p.destination/'old.xml').read_bytes()==b'xyz' and w.store.get('old.xml') is not None
+    assert w.last_snapshot['conflict_rows'][0]['state']=='blocked'
+
+
+def test_manual_delete_invalidated_after_reappearance(project):
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); sig=f.stat(); f.unlink(); w.cycle()
+    choose_action(w,'old.xml','keep'); f.write_bytes(b'abc'); os.utime(f,ns=(sig.st_atime_ns,sig.st_mtime_ns)); w.cycle(); f.unlink(); w.cycle()
+    assert w.last_snapshot['conflict_rows'][0]['action']=='pending'
+
+
+def test_ask_modified_timestamp_only_adopts_same_content(project):
+    src,_,p=project; f=put(src,'x.mov',b'abc'); w=new(p); ready(w); configure_policy(w,modified='ask')
+    sig=f.stat(); os.utime(f,ns=(sig.st_atime_ns,sig.st_mtime_ns+2_000_000_000)); ready(w)
+    assert w.entries[0].state=='Verificado' and not w.last_snapshot['conflict_rows']
+
+
+def test_delete_version_history_requires_review(project):
+    src,_,p=project; f=put(src,'x.mov',b'old'); w=new(p); ready(w); f.write_bytes(b'new data'); ready(w)
+    r=w.store.get('x.mov'); f.unlink(); configure_policy(w,deleted='delete'); w.cycle()
+    assert (p.destination/'x.mov').read_bytes()==b'old' and (p.destination/r['target']).read_bytes()==b'new data'
+    assert w.last_snapshot['conflict_rows'][0]['state']=='blocked'
