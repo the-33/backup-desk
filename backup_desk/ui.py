@@ -1,10 +1,11 @@
 """Desktop application: profiles, monitoring, tray, and automatic backup."""
 from __future__ import annotations
-import json, logging, os, sys, threading, time
+import json, logging, os, sys, threading, time, weakref
 from html import escape
 from dataclasses import replace
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
+from shiboken6 import isValid
 from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile, QFileInfo, QSettings, QRect, QSize, QItemSelectionModel, QEvent
 from PySide6.QtGui import QIcon, QCloseEvent, QAction, QPixmap, QPainter, QColor, QPen, QPalette, QImage
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QComboBox,QSpinBox,QFileDialog,QMessageBox,QProgressBar,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QSystemTrayIcon,QMenu,QCheckBox,QPlainTextEdit,QAbstractItemView,QGroupBox,QInputDialog,QStyle,QSplitter,QScrollArea,QFileIconProvider,QStyledItemDelegate,QStyleOptionProgressBar,QSizePolicy,QStyleOptionViewItem,QWidgetAction,QFrame,QTreeWidget,QTreeWidgetItem)
@@ -149,12 +150,29 @@ class Worker:
 # selection without drawing a second, custom accent overlay.
 class TableSelectionGuard(QObject):
     def __init__(self,view):
-        super().__init__(view);self.view=view
+        super().__init__(view)
+        # Do not keep the view alive through its child event filter. Qt can
+        # dispatch application events while Python wrappers are being torn down.
+        self._view_ref=weakref.ref(view)
+        view.destroyed.connect(self.detach)
         QApplication.instance().installEventFilter(self)
 
+    def detach(self):
+        self._view_ref=None
+        app=QApplication.instance()
+        if app is not None and isValid(app) and isValid(self):
+            app.removeEventFilter(self)
+
     def eventFilter(self,watched,event):
-        view=self.view
         kind=event.type()
+        if kind not in (QEvent.Type.MouseButtonPress,QEvent.Type.NonClientAreaMouseButtonPress,
+                        QEvent.Type.ApplicationDeactivate,QEvent.Type.ApplicationStateChange,
+                        QEvent.Type.WindowDeactivate):
+            return False
+        ref=getattr(self,'_view_ref',None)
+        view=ref() if ref is not None else None
+        if view is None or not isValid(self) or not isValid(view):
+            return False
         if kind in (QEvent.Type.MouseButtonPress,QEvent.Type.NonClientAreaMouseButtonPress):
             inside=(kind==QEvent.Type.MouseButtonPress and watched == view.viewport() and view.indexAt(event.position().toPoint()).isValid())
             if not inside:view.clearSelection()

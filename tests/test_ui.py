@@ -264,3 +264,87 @@ def test_table_row_selection_refresh_and_blank_click(app):
     ui.fill(table,rows)
     assert not table.selectionModel().hasSelection()
     table.close()
+
+
+
+def test_selection_guard_survives_missing_python_attributes(app):
+    from PySide6.QtCore import QEvent
+    from shiboken6 import delete
+    table=ui.table(['Archivo','Tamaño','Estado','Detalle'])
+    guard=table._selection_guard
+    try:
+        # Qt can still call the Python override during wrapper teardown.
+        ref=guard._view_ref
+        del guard._view_ref
+        try:
+            assert guard.eventFilter(table,QEvent(QEvent.Type.User)) is False
+            assert guard.eventFilter(table,QEvent(QEvent.Type.ApplicationDeactivate)) is False
+            QApplication.sendEvent(table,QEvent(QEvent.Type.ApplicationDeactivate))
+        finally:
+            guard._view_ref=ref
+    finally:
+        delete(table)
+
+
+def test_selection_guard_detaches_and_survives_view_destruction(app,monkeypatch,capfd):
+    import gc
+    import sys
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QWidget,QVBoxLayout
+    from shiboken6 import delete
+    exceptions=[]
+    monkeypatch.setattr(sys,'excepthook',lambda *args:exceptions.append(args))
+    parent=QWidget();layout=QVBoxLayout(parent)
+    table=ui.table(['Archivo','Tamaño','Estado','Detalle']);layout.addWidget(table)
+    guard=table._selection_guard
+    ui.fill(table,[('a','1','Pendiente','')]);table.setCurrentCell(0,0)
+    guard.detach()
+    assert guard._view_ref is None
+    assert guard.eventFilter(table,QEvent(QEvent.Type.ApplicationDeactivate)) is False
+    assert table.selectionModel().hasSelection()
+    # Also destroy a second view with its filter still installed, exercising
+    # the automatic destroyed-signal cleanup rather than just manual detach.
+    active=ui.table(['Archivo','Tamaño','Estado','Detalle']);layout.addWidget(active)
+    ui.fill(active,[('b','2','Verificado','')]);active.setCurrentCell(0,0)
+    active_guard=active._selection_guard
+    delete(parent)
+    del table,guard,active,active_guard,parent,layout
+    gc.collect()
+    other=QWidget()
+    try:
+        QApplication.sendEvent(other,QEvent(QEvent.Type.ApplicationDeactivate))
+        app.processEvents()
+    finally:
+        delete(other)
+    assert not exceptions
+    assert 'Error calling Python override of QObject::eventFilter()' not in capfd.readouterr().err
+
+
+
+def test_selection_guard_interpreter_shutdown(app):
+    import subprocess
+    import sys
+    from pathlib import Path
+    script="""
+from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout
+from backup_desk import ui
+app=QApplication([])
+app.setQuitOnLastWindowClosed(False)
+window=QWidget()
+layout=QVBoxLayout(window)
+for i in range(4):
+    table=ui.table(['Archivo','Tamaño','Estado','Detalle'])
+    layout.addWidget(table)
+    ui.fill(table,[('a','1','Pendiente','')])
+    table.setCurrentCell(0,0)
+window.show()
+app.processEvents()
+window.close()
+app.processEvents()
+# Leave widgets alive for normal interpreter shutdown, as in pytest.
+"""
+    result=subprocess.run([sys.executable,'-c',script],cwd=Path(ui.__file__).resolve().parent.parent,
+                          capture_output=True,text=True,timeout=30)
+    assert result.returncode==0, result.stderr
+    assert 'Error calling Python override of QObject::eventFilter()' not in result.stderr, result.stderr
+    assert 'Traceback (most recent call last)' not in result.stderr, result.stderr
