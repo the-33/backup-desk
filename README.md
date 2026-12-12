@@ -1,8 +1,8 @@
 # Backup Desk
 
-**Resumable, non-destructive, integrity-verified file backups over SMB for Windows.**
+**Resumable, non-destructive, integrity-verified file backups for Windows.**
 
-Backup Desk monitors a folder on a local or removable drive, backs up stable files to an SMB share, and keeps a shared inventory so that another Windows computer can monitor or resume the same backup. It is designed for large files and removable media, but is not limited to audiovisual projects.
+Backup Desk monitors a folder on a local or removable drive, backs up stable files to local, removable or shared filesystem storage, and keeps an inventory so that another Windows computer with access to the same backup can monitor or resume it. No specific network topology, VPN or tunnelling product is required. It is designed for large files and removable media, but is not limited to audiovisual projects.
 
 ## Features
 
@@ -11,7 +11,7 @@ Backup Desk monitors a folder on a local or removable drive, backs up stable fil
 - Stability checks and Windows file-sharing restrictions to avoid copying files still open for writing.
 - Resumable transfers with durable SHA-256 checkpoints every 64 MiB, configurable I/O blocks, and selective repair of damaged temporary ranges.
 - Full independent SHA-256 read-back before a temporary file is published. Existing destination files are never overwritten by the engine; conflicting versions are stored separately. Deleting a source file does not delete its backup.
-- Shared inventory, exclusive SMB project locks and remote activity monitoring. No shared SQLite database.
+- Shared inventory, exclusive filesystem project locks and remote activity monitoring. No shared SQLite database or additional server agent.
 - Native Qt Widgets interface, light/dark/system themes, Windows accent, resizable panes, transfer statistics, tray controls and deduplicated completion notifications.
 - Per-user Windows installation and automatic updates from stable public GitHub releases, with three-minute background polling and window/tray-aware progress.
 - Separate copy/read-back statistics, historical last measured rates, moving-average total ETA and an expandable full-depth folder tree with historical NAS-only records.
@@ -64,10 +64,10 @@ This creates a virtual environment if needed, installs dependencies, runs tests,
 
 ## Set up a backup
 
-1. Connect the source drive and ensure you can access your SMB share in Windows Explorer. Store any SMB credentials in Windows Credential Manager, not in the project.
-2. Select **Nuevo respaldo**, choose the source folder and a destination base directory. For example, `E:\SampleProject` and `\\nas\backups` create `\\nas\backups\SampleProject_BACKUP`. A mapped network drive is converted to its UNC path.
+1. Connect the source drive and ensure you can access the destination in Windows Explorer. It may be a fixed/removable drive or network share. Store any network credentials in Windows Credential Manager, not in the project.
+2. Select **Nuevo respaldo**, choose the source folder and a destination base directory. For example, `E:\SampleProject` and `\\nas\backups` create `\\nas\backups\SampleProject_BACKUP`. A mapped network drive is converted to its UNC path. A local destination such as `D:\Backups` is also supported; newly created local destination profiles bind the destination volume ID to prevent accidental writes after a drive-letter reassignment. If that drive moves to a different letter, select its new location explicitly.
 3. Keep the default stability interval (30 seconds) and automatic I/O block (4 MiB) initially. The profile stores a volume ID, source relative path and, if available, the physical serial fingerprint. Changing the drive letter does not change the backup identity. No marker is written to the source drive.
-4. On another computer with access to the same SMB share, choose **Abrir respaldo NAS** and select the existing `_BACKUP` folder. This imports the shared project identity; the source drive need not be connected. Profiles can also be exported/imported as JSON.
+4. On another computer with access to the same physical backup, choose **Abrir respaldo existente** and select its existing `_BACKUP` folder. Its path may differ on the other computer. This imports the shared project identity; the source drive need not be connected. Profiles can also be exported/imported as JSON.
 5. Keep the original data. The verified total only counts fully published or separately preserved conflict versions, not in-progress temporaries.
 
 Removing a profile does not delete any source files or backups. To stop the application, use the tray exit action; closing the window only hides it. Disable **Iniciar con Windows** to stop automatic startup.
@@ -121,11 +121,13 @@ The compact heartbeat is best-effort telemetry while the writer holds the existi
 
 - The source is opened for reading only. Windows sharing restrictions reject concurrent incompatible writers; the engine waits for stable size/mtime. A closed file may still be incomplete (for example, an interrupted camera-card ingest). For critical ingestion, stage files outside the monitored folder and move completed files into it.
 - Each 64 MiB extent is checkpointed after flushing its data. Resume reconstructs the complete source hash locally; normally it reads only the last committed remote extent and any uncommitted suffix before resuming the write. A damaged or incompatible journal falls back to comparison. The final temporary file is always independently read back in full and checked before non-overwriting publication. Checkpoints alone are not evidence of final integrity.
-- Normal rescans use registered size and modification timestamps for speed; **Verificar todo** performs full auditing to detect changed content with identical metadata. Verification currently reads through SMB, so write and read-back can consume roughly twice the network traffic of the original material.
-- Locks depend on the SMB server correctly enforcing exclusive file opens. Test this on your actual server from two Windows clients. The Linux tests exercise local filesystem semantics, not an actual Windows SMB server.
+- Normal rescans use registered size and modification timestamps for speed; **Verificar todo** performs full auditing to detect changed content with identical metadata. Verification reads back from the destination; network storage can consume roughly twice the network traffic of the original material.
+- Concurrent access requires the same underlying filesystem to enforce exclusive file opens and non-overwriting publication across all clients. SMB shares and local Windows filesystems are the intended backends; independently synced cloud folders, copies on separate drives and filesystems that do not honor these semantics cannot coordinate reliably. Test network storage on your actual server from two Windows clients. The Linux tests exercise local filesystem semantics and injected faults, not real Windows SMB sessions.
+- A failed data I/O abandons the current write session; the next cycle acquires a new lock and reconciles manifests before resuming. No verified files are overwritten. Inventory and heartbeat are advisory atomic JSON publications without a durability flush; verified manifests, project identity and checkpoints retain their durability operations.
+- The monitor polls the project marker, inventory, heartbeat and lock independently with bounded in-flight requests. It keeps historical data when a request fails, marks uncertainty explicitly and does not infer a live transfer solely from lock occupancy. A disconnected observer cannot receive new progress until it can access the storage again.
 - A backup is not a substitute for multiple independent copies. A single NAS may fail or lose data, and a flush cannot guarantee survival of a server or disk failure. Do not delete the only original after seeing 100% in the app.
 - Long SMB calls can block until the OS times out; animation is not proof of network progress. Automatic recovery does not guarantee uninterrupted operation. Do not edit the backed-up files with other software.
-- Use supported, patched SMB servers and a private network or trusted VPN. The application does not configure routers, firewalls, SSH or NAS accounts.
+- Use supported, patched SMB servers and a private network or trusted VPN. The application does not configure routers, firewalls, SSH, VPNs or NAS accounts, and does not depend on Tailscale.
 
 ## Validate with two Windows computers
 

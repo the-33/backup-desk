@@ -12,12 +12,28 @@ def duration(s):
     s=int(s); h,r=divmod(s,3600); m,ss=divmod(r,60)
     return (f'{h} h ' if h else '')+(f'{m} min ' if m or h else '')+f'{ss} s'
 
+def display_snapshot(snapshot, now):
+    """A blocked writer cannot emit UI updates. Use local receipt age, not
+    the remote clock, to stop showing an old speed as instantaneous."""
+    received=snapshot.get('_received_at')
+    if received is None or now-received<=45 or snapshot.get('stale'):
+        return snapshot
+    from .engine import LIVE_PHASES
+    phase=snapshot.get('phase','')
+    if phase not in LIVE_PHASES and not snapshot.get('remote_active'):
+        return snapshot
+    result={**snapshot,'stale':True,'nas_online':None,'remote_active':False,
+        'remote_reported':bool(snapshot.get('remote_active')),'inventory_lagging':True,
+        'phase':'Esperando E/S: '+phase,
+        'message':'Sin actualización del motor durante más de 45 s. Se conserva el último estado; la operación puede seguir pendiente.'}
+    return result
+
 def nas_status(d):
     phase=d.get('phase','');local=d.get('local_phase',phase);online=d.get('nas_online')
     if local.startswith('Conflicto de credenciales'):return 'error','Credenciales'
     if online is True:return 'ready','Disponible'
     if online is False:return 'error','Sin acceso'
-    if phase.startswith(('Conectando','Esperando NAS')):return 'waiting','Comprobando…'
+    if phase.startswith(('Conectando','Esperando NAS','Esperando E/S')):return 'waiting','Comprobando…'
     return 'unknown','Sin comprobar'
 
 
@@ -93,7 +109,7 @@ def total_eta_text(d):
     import math
     def suffix(missing):
         return ' · parcial (sin '+('verificación' if missing==['read'] else 'copia' if missing==['write'] else 'mediciones')+')' if missing else ''
-    live=not d.get('stale') and not d.get('inventory_reconciling') and not d.get('inventory_lagging') and (d.get('phase') not in ('Pausado','Esperando disco','Esperando NAS','Esperando / error','Error','Deteniendo'))
+    live=not d.get('stale') and not d.get('remote_progress_delayed') and not d.get('inventory_reconciling') and not d.get('inventory_lagging') and (d.get('phase') not in ('Pausado','Esperando disco','Esperando NAS','Esperando / error','Error','Deteniendo'))
     if live:
         current, missing=estimate_info(d)
         if current is not None: return duration(current)+suffix(missing)

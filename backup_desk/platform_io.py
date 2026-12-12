@@ -1,12 +1,14 @@
 """Windows file sharing, volume discovery, and non-overwriting publication."""
 from __future__ import annotations
 import contextlib
+import logging
 import os
 import stat
 import hashlib
 import struct
 from pathlib import Path
 
+LOG=logging.getLogger(__name__)
 WINDOWS = os.name == 'nt'
 if WINDOWS:
     import ctypes as C
@@ -48,6 +50,16 @@ def long_path(path: Path | str) -> str:
     return p
 
 @contextlib.contextmanager
+def close_preserving_error(f):
+    try:
+        yield f
+    except BaseException:
+        try: f.close()
+        except OSError: LOG.warning('Error secundario cerrando descriptor',exc_info=True)
+        raise
+    else: f.close()
+
+@contextlib.contextmanager
 def win_open(path: Path, access: int, share: int, disposition: int, flags: int, mode: str):
     h = K.CreateFileW(long_path(path), access, share, None, disposition, flags, None)
     if h == INVALID:
@@ -65,7 +77,7 @@ def win_open(path: Path, access: int, share: int, disposition: int, flags: int, 
     except BaseException:
         os.close(fd)
         raise
-    with f:
+    with close_preserving_error(f):
         yield f
 
 @contextlib.contextmanager
@@ -83,7 +95,10 @@ def monitor_handle(path: Path):
         if error in (32,33): raise BusyFile(f'Archivo ocupado (Win32 {error}): {path}')
     else: raise C.WinError(error)
     try: yield h
-    finally:
+    except BaseException:
+        if not K.CloseHandle(h): LOG.warning('Error secundario cerrando handle de lectura: %s',C.get_last_error())
+        raise
+    else:
         if not K.CloseHandle(h): raise C.WinError(C.get_last_error())
 
 
@@ -113,7 +128,7 @@ def stable_reader(path: Path):
     else:
         import fcntl
         fd = os.open(path, os.O_RDONLY | getattr(os,'O_NOFOLLOW',0))
-        with os.fdopen(fd,'rb',buffering=0) as f:
+        with close_preserving_error(os.fdopen(fd,'rb',buffering=0)) as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError as e:
@@ -129,7 +144,7 @@ def project_lock(path: Path):
     else:
         import fcntl
         fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os,'O_NOFOLLOW',0), 0o600)
-        with os.fdopen(fd,'r+b',buffering=0) as f:
+        with close_preserving_error(os.fdopen(fd,'r+b',buffering=0)) as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
@@ -171,7 +186,7 @@ def partial_writer(path: Path):
     else:
         import fcntl
         fd=os.open(path, os.O_RDWR | os.O_CREAT | getattr(os,'O_NOFOLLOW',0), 0o600)
-        with os.fdopen(fd,'r+b',buffering=0) as f:
+        with close_preserving_error(os.fdopen(fd,'r+b',buffering=0)) as f:
             try: fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e: raise BusyFile(str(path)) from e
             yield f
@@ -285,15 +300,23 @@ def drives() -> list[dict]:
     return result
 
 def unc_path(path: str) -> str:
-    """Resolve drive mappings at setup; credentials stay in Windows."""
+    """Normalize a storage path; resolve mapped network drives to UNC.
+
+    Local fixed/removable volumes are valid destinations too. Credentials
+    and any VPN/routing remain entirely outside the application.
+    """
+    if not str(path).strip() or not Path(path).is_absolute():
+        raise ValueError('Selecciona una ruta de destino absoluta.')
     if not WINDOWS:
         return os.path.abspath(path)
     p = Path(path).absolute()
     if str(p).startswith('\\\\'):
         return str(p)
     drive = p.drive
-    if not drive or K.GetDriveTypeW(drive+'\\') != 4:
-        raise ValueError('Selecciona una carpeta de red (unidad NAS o ruta UNC).')
+    kind=K.GetDriveTypeW(drive+'\\') if drive else 0
+    if kind in (2,3): return str(p)
+    if kind != 4:
+        raise ValueError('Selecciona una carpeta de almacenamiento local, extraíble o de red.')
     size = W.DWORD(32768)
     buf = C.create_unicode_buffer(size.value)
     rc = M.WNetGetConnectionW(drive, buf, C.byref(size))

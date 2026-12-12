@@ -89,6 +89,7 @@ def estimate(snapshot):
 
 def current_eta(snapshot):
     """Use phase-specific moving averages, falling back only without samples."""
+    if snapshot.get('remote_progress_delayed'): return None
     c = snapshot.get('current') or {}
     if snapshot.get('stale') or not c: return None
     phase = c.get('phase')

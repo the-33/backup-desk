@@ -28,12 +28,10 @@ def test_ready_only_and_sibling_counts():
 
 def test_profile_roundtrip_and_identity(tmp_path):
     # Validation/serialization does not access the destination filesystem.
-    # Windows requires an absolute UNC path even for a synthetic profile.
+    # Both absolute local paths and UNC shares are valid destinations.
     destination=r'\\test-server\test-share' if io.WINDOWS else str(tmp_path)
     p=Profile('id','name','vol','src','src',destination)
-    if io.WINDOWS:
-        with pytest.raises(ValueError,match='ruta UNC'):
-            replace(p,destination_base=str(tmp_path)).validate()
+    assert replace(p,destination_base=str(tmp_path)).validate().destination_base==str(tmp_path)
     assert 'folder_priorities' not in p.to_dict()
     q=replace(p,folder_priorities={'video':1,'video/roll_1':2}).validate()
     assert q.identity==p.identity

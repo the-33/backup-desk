@@ -630,9 +630,9 @@ def test_remote_publication_failure_announced_without_losing_last_inventory(proj
     with io.project_lock(writer.store.meta/'lock') as lock:
         writer.lease=eng.Lease(lock);writer.phase='Copiando';writer.current={'phase':'Copiando','file':'new.mov','total':100,'bytes':20,'speed':10}
         published=writer._published_inventory_time
-        def fail_inventory(path,data):
+        def fail_inventory(path,data,**kwargs):
             if path==writer.store.snapshot:raise PermissionError('test SMB rename contention')
-            return original(path,data)
+            return original(path,data,**kwargs)
         monkeypatch.setattr(eng,'atomic_json',fail_inventory)
         writer.update(force=True,publish=True)
         assert writer._published_inventory_time==published
@@ -777,3 +777,188 @@ def test_stale_heartbeat_only_and_terminal_state(project):
         # Terminal data is not retained as a live/delayed transfer.
         eng.atomic_json(writer.store.activity,{**snap,'phase':'Al día','time':snap['time']+1})
         reader.observe_without_disk();assert not events[-1]['remote_delayed'] and not events[-1]['remote_active']
+
+
+def test_local_storage_create_attach_and_volume_guard(project,monkeypatch):
+    src,base,_=project
+    put(src,'local.mov',b'local destination')
+    p=Profile.create(str(src),str(base),stability_seconds=5)
+    assert p.destination_base==str(base)
+    if io.WINDOWS:
+        assert p.destination_volume_id==io.volume_info(base.anchor)['id']
+    writer=new(p); ready(writer)
+    attached=Profile.from_backup(str(p.destination))
+    assert attached.identity==p.identity and attached.destination==p.destination
+    assert (p.destination/'local.mov').read_bytes()==b'local destination'
+    assert Profile.from_dict(p.to_dict())==p
+    # A reassigned local destination is never silently initialized.
+    guarded=replace(p,destination_volume_id='expected-volume')
+    monkeypatch.setattr(Profile,'destination_binding',staticmethod(lambda _: 'different-volume'))
+    put(src,'must-not-copy.mov',b'wrong disk')
+    errors=[]; e=new(guarded,errors.append); e.cycle()
+    assert 'volumen de destino no coincide' in errors[-1]['message']
+    assert not (p.destination/'must-not-copy.mov').exists()
+
+
+def test_blocked_inventory_read_does_not_block_heartbeat_or_lock(project,monkeypatch):
+    src,_,p=project; put(src,'clip',b'data'); writer=eng.Engine(p,lambda _:None,client_id='writer'); ready(writer)
+    snap=read_json(writer.store.snapshot)
+    snap.update(phase='Copiando',host='PC-WRITER',time=time.time(),current={'file':'next.mov','bytes':10,'total':100,'speed':5,'phase':'Copiando'})
+    eng.atomic_json(writer.store.activity,snap); eng.atomic_json(writer.store.snapshot,snap)
+    entered=threading.Event(); release=threading.Event(); calls=[]; original=eng.read_telemetry
+    def read(path):
+        if path.name=='status.json':
+            calls.append(path); entered.set(); assert release.wait(15)
+        return original(path)
+    monkeypatch.setattr(eng,'read_telemetry',read)
+    events=[]; reader=eng.Engine(p,events.append,client_id='reader'); reader._running=True
+    try:
+        with io.project_lock(writer.store.meta/'lock'):
+            deadline=time.monotonic()+8
+            while time.monotonic()<deadline:
+                reader.observe_without_disk()
+                if entered.is_set() and events[-1]['remote_active']: break
+                time.sleep(.01)
+            else: pytest.fail('Heartbeat and lock were blocked by the inventory')
+            assert not events[-1]['inventory_read_ok'] and events[-1]['current']['bytes']==10
+            for _ in range(10): reader.observe_without_disk()
+            assert len(calls)==1
+            release.set()
+            deadline=time.monotonic()+8
+            while time.monotonic()<deadline:
+                reader.observe_without_disk()
+                if events[-1]['inventory_read_ok']: break
+                time.sleep(.01)
+            else: pytest.fail('Inventory did not recover')
+            assert events[-1]['remote_active'] and events[-1]['complete']==1
+    finally: release.set()
+
+
+def test_blocked_inventory_publish_does_not_block_copy_and_drains_before_unlock(project,monkeypatch):
+    src,_,p=project; data=os.urandom(16384); put(src,'big.mov',data); writer=new(p); writer.cycle()
+    writer.seen={k:(sig,time.monotonic()-100) for k,(sig,_) in writer.seen.items()}
+    entered=threading.Event(); release=threading.Event(); original=writer._write_telemetry
+    def publish(path,snapshot):
+        if path==writer.store.snapshot and snapshot['phase'] in eng.LIVE_PHASES:
+            entered.set(); assert release.wait(15)
+        return original(path,snapshot)
+    monkeypatch.setattr(writer,'_write_telemetry',publish)
+    # Ensure publication really begins before the copy progresses.
+    original_process=writer.process
+    def process(entry):
+        assert entered.wait(8)
+        return original_process(entry)
+    monkeypatch.setattr(writer,'process',process)
+    thread=threading.Thread(target=writer.cycle,daemon=True); thread.start()
+    try:
+        assert entered.wait(8)
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            if writer.entries and writer.entries[0].state in eng.DONE: break
+            time.sleep(.01)
+        else: pytest.fail('Copy was blocked by the inventory publisher')
+        assert (p.destination/'big.mov').read_bytes()==data
+        assert io.project_lock_held(writer.store.meta/'lock') is True
+        assert thread.is_alive()
+    finally:
+        release.set(); thread.join(10)
+    assert not thread.is_alive()
+    assert io.project_lock_held(writer.store.meta/'lock') is False
+    assert read_json(writer.store.snapshot)['phase']=='Al día'
+    assert read_json(writer.store.snapshot)['complete']==1
+
+
+def test_failed_write_abandons_lease_preserves_error_and_resumes(project,monkeypatch,caplog):
+    import errno
+    src,_,p=project; data=os.urandom(8192); put(src,'a.mov',data); put(src,'b.mov',b'next')
+    writer=new(p); writer.cycle(); writer.seen={k:(sig,time.monotonic()-100) for k,(sig,_) in writer.seen.items()}
+    original=eng.Journal.commit; original_flush=eng.flush; failed=False
+    def broken_commit(j,index,sha,part):
+        nonlocal failed
+        original(j,index,sha,part)
+        if index==0 and not failed:
+            failed=True
+            raise OSError(errno.EBADF,'original SMB write error')
+    def fail_secondary(f):
+        if failed: raise OSError(errno.EINVAL,'secondary flush must not mask original')
+        return original_flush(f)
+    monkeypatch.setattr(eng.Journal,'commit',broken_commit); monkeypatch.setattr(eng,'flush',fail_secondary)
+    writer.cycle(); old_session=writer.session
+    assert writer.lease is None and io.project_lock_held(writer.store.meta/'lock') is False
+    assert not (p.destination/'a.mov').exists() and not (p.destination/'b.mov').exists()
+    assert (writer.store.parts/(eng.key('a.mov')+'.part')).exists()
+    assert 'original SMB write error' in caplog.text
+    assert 'secondary flush must not mask original' not in caplog.text
+    monkeypatch.setattr(eng.Journal,'commit',original); monkeypatch.setattr(eng,'flush',original_flush)
+    writer.retries.clear(); writer.cycle()
+    assert writer.session!=old_session and writer.last_snapshot['complete']==2
+    assert (p.destination/'a.mov').read_bytes()==data and (p.destination/'b.mov').read_bytes()==b'next'
+    assert writer.store.get('a.mov')['sha256']==hashlib.sha256(data).hexdigest()
+
+
+def test_lock_check_failure_is_permanent_for_that_lease(monkeypatch,tmp_path):
+    path=tmp_path/'lock'
+    with io.project_lock(path) as f:
+        lease=eng.Lease(f); original=eng.flush
+        def fail(_): raise OSError('invalid SMB lock handle')
+        monkeypatch.setattr(eng,'flush',fail)
+        with pytest.raises(eng.LeaseLost,match='invalid SMB lock handle'): lease.check(force=True)
+        monkeypatch.setattr(eng,'flush',original)
+        with pytest.raises(eng.LeaseLost): lease.check(force=True)
+        assert lease.lost
+    with io.project_lock(path) as f: eng.Lease(f).check(force=True)
+
+
+def test_stale_terminal_inventory_with_occupied_lock_never_reports_waiting_disk(project):
+    src,_,p=project;put(src,'clip',b'data');writer=new(p);ready(writer)
+    status=read_json(writer.store.snapshot);status.update(time=time.time()-100,phase='Al día')
+    eng.atomic_json(writer.store.snapshot,status);writer.store.activity.unlink(missing_ok=True)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.observe_without_disk()
+        assert events[-1]['phase']=='Esperando bloqueo de la NAS'
+        assert events[-1]['lock_busy'] and not events[-1]['remote_active']
+
+
+def test_old_remote_state_is_historical_if_lock_probe_is_unavailable(project,monkeypatch):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    status=read_json(writer.store.snapshot);status.update(time=time.time()-100,phase='Copiando',current={'file':'next','bytes':10})
+    eng.atomic_json(writer.store.activity,status);eng.atomic_json(writer.store.snapshot,status)
+    monkeypatch.setattr(io,'project_lock_held',lambda _:None)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader');reader.observe_without_disk()
+    assert events[-1]['phase']=='Actividad remota sin confirmar: Copiando'
+    assert events[-1]['stale'] and not events[-1]['remote_active']
+    assert events[-1]['current']['bytes']==10
+
+
+def test_late_heartbeat_response_does_not_confirm_live_activity(project,monkeypatch):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    status=read_json(writer.store.snapshot);status.update(time=time.time()-100,phase='Copiando')
+    eng.atomic_json(writer.store.activity,status);eng.atomic_json(writer.store.snapshot,status)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader');original=reader._observe
+    def observe(kind,path,read,interval=2.,max_age=10.):
+        if kind=='heartbeat':
+            return eng.Observation({**status,'time':time.time()},completed=time.monotonic(),duration=68.)
+        return original(kind,path,read,interval,max_age)
+    monkeypatch.setattr(reader,'_observe',observe)
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.observe_without_disk()
+        assert not events[-1]['remote_active'] and events[-1]['remote_delayed']
+        assert 'lectura lenta' in events[-1]['monitor_error']
+
+
+def test_failed_scan_preserves_previous_shared_inventory(project,monkeypatch):
+    src,_,p=project;put(src,'clip',b'data');writer=new(p);ready(writer)
+    previous=writer.store.snapshot.read_bytes()
+    def fail(*args): raise OSError('NAS lost during reconciliation')
+    monkeypatch.setattr(writer.store,'load_catalog',fail)
+    writer.cycle()
+    assert writer.store.snapshot.read_bytes()==previous
+    assert writer.lease is None and not writer._reconciling
+    assert io.project_lock_held(writer.store.meta/'lock') is False
+
+
+def test_destination_overlap_rejected(project):
+    src,_,p=project;put(src,'clip',b'data');events=[]
+    e=new(replace(p,destination_base=str(src)),events.append);e.cycle()
+    assert 'solapan' in events[-1]['message'] and not (src/(p.folder_name+'_BACKUP')).exists()

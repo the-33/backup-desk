@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.10 — Storage-independent monitoring and recovery
+
+- Accept local fixed/removable destinations alongside mapped drives and UNC shares. Bind newly created local destinations to their volume ID; keep existing shared identities and metadata namespaces. No VPN or topology-specific dependency.
+- Separate bounded observer I/O channels and coalesce asynchronous inventory publication under the writer lock. Preserve previous inventory during reconciliation, distinguish delayed/unknown telemetry and track observation latency. Remove explicit durability flushes only from advisory heartbeat and inventory JSON.
+- Abandon a failed data I/O session, preserve the original exception, reacquire the exclusive project lock on the next cycle and retain durable checkpoints, manifests and complete SHA-256 verification. Record slow writes/flushes.
+- Show historical rather than instantaneous progress when the engine or remote transfer stops updating. Add simulated blocked I/O, recovery, local destination and concurrency regressions. Real Windows SMB validation remains required.
+
 ## 1.4.9 — SMB observer resilience
 
 - Read replaceable telemetry through direct Win32 handles with ordinary UNC spelling and read/write/delete sharing; retain checked fallback. Probe lock occupancy without CRT descriptors or writes.

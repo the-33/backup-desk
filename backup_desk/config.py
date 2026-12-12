@@ -27,21 +27,26 @@ def metadata_dir(dest: Path) -> Path:
     return found[0] if found else dest/META
 
 
-def atomic_json(path: Path, data):
+def atomic_json(path: Path, data, *, durable=True, before_replace=None):
     tmp = path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
+    replaced=False; created=False
     try:
-        with tmp.open('x',encoding='utf-8') as f:
+        with io.close_preserving_error(tmp.open('x',encoding='utf-8')) as f:
+            created=True
             json.dump(data,f,ensure_ascii=False,separators=(',',':'))
-            f.flush(); os.fsync(f.fileno())
+            f.flush()
+            if durable: os.fsync(f.fileno())
         for attempt in range(5):
             try:
-                os.replace(tmp,path); break
+                if before_replace is not None: before_replace()
+                os.replace(tmp,path); replaced=True; break
             except PermissionError:
                 if attempt==4: raise
                 time.sleep(.05*(attempt+1))
     finally:
-        try: tmp.unlink(missing_ok=True)
-        except OSError: pass
+        if created and not replaced:
+            try: tmp.unlink(missing_ok=True)
+            except OSError: pass
 
 def read_json(path: Path, default=None):
     try:
@@ -81,6 +86,7 @@ class Profile:
     transfer_block_mib: int = 0 # automatic (4 MiB), or an explicit local I/O size
 
     folder_priorities: dict[str, int] = field(default_factory=dict) # local advisory scheduling
+    destination_volume_id: str = "" # local-only destination binding; never part of shared identity
 
     @property
     def destination(self) -> Path:
@@ -115,9 +121,24 @@ class Profile:
             raise ValueError('Nombre de carpeta inválido')
         if not 5 <= self.stability_seconds <= 3600: raise ValueError('Espera entre 5 y 3600 segundos')
         if not Path(self.destination_base).is_absolute(): raise ValueError('Destino debe ser absoluto')
-        if io.WINDOWS and not self.destination_base.startswith('\\\\'):
-            raise ValueError('El destino debe ser una ruta UNC de red')
+        if not isinstance(self.destination_volume_id,str): raise ValueError('Identidad de destino inválida')
         return self
+
+    @staticmethod
+    def destination_binding(base):
+        if io.WINDOWS and not str(base).startswith('\\\\'):
+            return io.volume_info(Path(base).anchor)['id']
+        return ''
+
+    def check_destination(self):
+        if self.destination_volume_id and self.destination_binding(self.destination_base)!=self.destination_volume_id:
+            raise OSError('El volumen de destino no coincide con el registrado. No se escribirá en otro disco.')
+
+    def with_destination(self, dest):
+        from dataclasses import replace
+        if str(dest)==self.destination_base: return self.validate()
+        base=io.unc_path(dest)
+        return replace(self,destination_base=base,destination_volume_id=self.destination_binding(base)).validate()
 
     @classmethod
     def create(cls, source: str, dest: str, name: str='', stability_seconds=30):
@@ -130,7 +151,8 @@ class Profile:
         info=io.volume_info(root)
         rel=p.relative_to(root).as_posix()
         folder=p.name or info['label'].replace(':','').replace('\\','')
-        return cls(uuid.uuid4().hex,name or folder,info['id'],rel,folder,io.unc_path(dest),stability_seconds,True,root if not io.WINDOWS else '',info.get('hardware_id','')).validate()
+        base=io.unc_path(dest)
+        return cls(uuid.uuid4().hex,name or folder,info['id'],rel,folder,base,stability_seconds,True,root if not io.WINDOWS else '',info.get('hardware_id',''),destination_volume_id=cls.destination_binding(base)).validate()
 
     @classmethod
     def from_backup(cls, folder: str):
@@ -142,7 +164,7 @@ class Profile:
         d=read_json(marker)
         if not isinstance(d,dict) or d.get('schema')!=1: raise ValueError('No se encontró un respaldo inicializado por la aplicación.')
         name=dest.name[:-7]
-        p=cls(uuid.uuid4().hex,name,d['volume_id'],d['source_rel'],name,str(dest.parent)).validate()
+        p=cls(uuid.uuid4().hex,name,d['volume_id'],d['source_rel'],name,str(dest.parent),destination_volume_id=cls.destination_binding(dest.parent)).validate()
         if p.identity!=d: raise ValueError('La carpeta no coincide con el perfil registrado en la NAS.')
         io.check_components(meta/'disk.json')
         disk=read_json(meta/'disk.json',{})
@@ -153,6 +175,7 @@ class Profile:
         d=asdict(self)
         if not self.transfer_block_mib: d.pop('transfer_block_mib')
         if not self.folder_priorities: d.pop('folder_priorities')
+        if not self.destination_volume_id: d.pop('destination_volume_id')
         return d
 
     @classmethod

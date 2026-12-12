@@ -5,7 +5,9 @@ committing a record. A short/torn journal or a legacy part is recoverable.
 The project lock must be held by the caller.
 """
 from __future__ import annotations
-import os, struct
+import os, struct, logging, time
+
+LOG=logging.getLogger(__name__)
 
 MAGIC = b'BDCP0001'
 HEADER = struct.Struct('>8sQqQ')
@@ -15,13 +17,22 @@ HASH_SIZE = 32
 def write_all(f, data):
     view=memoryview(data)
     while view:
-        n=f.write(view)
+        started=time.monotonic()
+        try: n=f.write(view)
+        finally:
+            elapsed=time.monotonic()-started
+            if elapsed>=2: LOG.warning('Escritura almacenamiento: %.2f s (%s)',elapsed,getattr(f,'name','?'))
         if not n: raise OSError('Escritura incompleta')
         view=view[n:]
 
 
 def flush(f):
-    f.flush(); os.fsync(f.fileno())
+    for name, operation in (('flush',f.flush),('fsync',lambda:os.fsync(f.fileno()))):
+        started=time.monotonic()
+        try: operation()
+        finally:
+            elapsed=time.monotonic()-started
+            if elapsed>=2: LOG.warning('%s almacenamiento: %.2f s (%s)',name,elapsed,getattr(f,'name','?'))
 
 
 class Journal:

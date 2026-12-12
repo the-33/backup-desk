@@ -74,3 +74,14 @@ def test_tray_badge_native_pixel_mask(px):
     assert quadrant['light']>=1
     assert quadrant['dark']>=1
     assert not any(x==0 and y==0 for x,y,_ in pixels)
+
+
+def test_stalled_local_transfer_displays_historical_data(copying):
+    from backup_desk.presentation import display_snapshot
+    d={**copying,'_received_at':100}
+    assert display_snapshot(d,144) is d
+    result=display_snapshot(d,146)
+    assert result['phase']=='Esperando E/S: Copiando' and result['stale']
+    assert nas_status(result)==('waiting','Comprobando…')
+    assert tray_summary(result)['speed']=='Velocidad: —'
+    assert d['current']['speed']==5_000_000 and not d.get('stale')
