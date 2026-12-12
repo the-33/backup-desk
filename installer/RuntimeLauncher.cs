@@ -81,10 +81,19 @@ internal static class RuntimeLauncher {
             using(var child=Process.Start(new ProcessStartInfo(ps,string.Join(" ",args.Select(Quote))) { UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=work })) { if(child==null) throw new IOException("Could not start runtime provisioning"); }
         } catch { Log("Prerequisite bootstrap failed; inspect "+work); throw; }
     }
+    // Separate trace for unattended distribution tests. The GUI process writes
+    // its own trace; production launches do not create this file.
+    private static void SmokeTrace(string path, string message) {
+        if (String.IsNullOrEmpty(path)) return;
+        try { File.AppendAllText(path+".launcher",message+Environment.NewLine,new UTF8Encoding(false)); } catch { }
+    }
     [STAThread]
     private static int Main(string[] args) {
+        string trace=args.Contains("--distribution-smoke-test")?Environment.GetEnvironmentVariable("BACKUP_DESK_SMOKE_LOG"):null;
         try {
+            SmokeTrace(trace,"CLR launcher entered; checking runtime");
             bool ready=Ready();
+            SmokeTrace(trace,"Runtime ready: "+ready);
             if(args.Contains("--runtime-check-only")) return ready?0:42;
             if(!ready) {
                 // The old updater waits just five seconds for a failed startup. Exit quickly so it restores the prior App.
@@ -93,7 +102,14 @@ internal static class RuntimeLauncher {
                 Log("Runtime missing; returning early for legacy updater rollback"); return 42;
             }
             var info=new ProcessStartInfo(Path.Combine(App,"BackupDesk-core.exe"),string.Join(" ",args.Select(Quote))) { UseShellExecute=false, WorkingDirectory=App };
-            using(var core=Process.Start(info)) { if(core==null) return 1; core.WaitForExit(); return core.ExitCode; }
-        } catch(Exception ex) { Log(ex.ToString()); return 1; }
+            SmokeTrace(trace,"Starting frozen core");
+            using(var core=Process.Start(info)) {
+                if(core==null) return 1;
+                SmokeTrace(trace,"Waiting for core PID "+core.Id);
+                core.WaitForExit();
+                SmokeTrace(trace,"Core exit code: "+core.ExitCode);
+                return core.ExitCode;
+            }
+        } catch(Exception ex) { SmokeTrace(trace,ex.ToString()); Log(ex.ToString()); return 1; }
     }
 }
