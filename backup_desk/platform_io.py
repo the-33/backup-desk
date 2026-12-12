@@ -20,6 +20,8 @@ if WINDOWS:
     K.GetFileAttributesW.restype = W.DWORD
     K.CloseHandle.argtypes = [W.HANDLE]
     K.CloseHandle.restype = W.BOOL
+    K.ReadFile.argtypes = [W.HANDLE,W.LPVOID,W.DWORD,C.POINTER(W.DWORD),W.LPVOID]
+    K.ReadFile.restype = W.BOOL
     K.GetLogicalDrives.argtypes = []
     K.GetLogicalDrives.restype = W.DWORD
     K.GetDriveTypeW.argtypes = [W.LPCWSTR]
@@ -67,6 +69,39 @@ def win_open(path: Path, access: int, share: int, disposition: int, flags: int, 
         yield f
 
 @contextlib.contextmanager
+def monitor_handle(path: Path):
+    """Read-only open, compatible with ordinary SMB clients; no CRT descriptor.
+
+    Never used for write authorization. Share read/write/delete so observation
+    cannot deny the writer's atomic telemetry replacement.
+    """
+    names=dict.fromkeys((os.path.abspath(os.fspath(path)),long_path(path)))
+    for name in names:
+        h=K.CreateFileW(name,0x80000000,7,None,3,0x80,None)
+        if h!=INVALID: break
+        error=C.get_last_error()
+        if error in (32,33): raise BusyFile(f'Archivo ocupado (Win32 {error}): {path}')
+    else: raise C.WinError(error)
+    try: yield h
+    finally:
+        if not K.CloseHandle(h): raise C.WinError(C.get_last_error())
+
+
+def read_monitor_bytes(path: Path):
+    """Read the replaceable status file using ReadFile on its native handle."""
+    with monitor_handle(path) as h:
+        buf=C.create_string_buffer(256*1024); n=W.DWORD(); chunks=[]
+        while True:
+            if not K.ReadFile(h,buf,len(buf),C.byref(n),None):
+                error=C.get_last_error()
+                if error==38: break  # ERROR_HANDLE_EOF
+                raise C.WinError(error)
+            if not n.value: break
+            chunks.append(buf.raw[:n.value])
+        return b''.join(chunks)
+
+
+@contextlib.contextmanager
 def stable_reader(path: Path):
     """Deny concurrent writes/deletes for lifetime of the Windows handle."""
     if WINDOWS:
@@ -109,7 +144,7 @@ def project_lock_held(path: Path) -> bool | None:
     """
     try:
         if WINDOWS:
-            with win_open(path, 0x80000000, 0, 3, 0x00200000, 'rb'):
+            with monitor_handle(path):
                 return False
         else:
             import fcntl

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.9 — SMB observer resilience
+
+- Read replaceable telemetry through direct Win32 handles with ordinary UNC spelling and read/write/delete sharing; retain checked fallback. Probe lock occupancy without CRT descriptors or writes.
+- Preserve last known remote progress when telemetry is delayed or unreadable and the lock remains occupied; never label it live without fresh telemetry. No changes to exclusive writer locks or verification.
+
 ## 1.4.8 — Hierarchical folder priorities and desktop polish
 
 - Add local per-profile folder priorities (0 through sibling count minus one, default 0). Equal ranks use alphabetic folder order; files directly in a parent precede its child folders. Apply changes between ready files, without interrupting or bypassing verification.

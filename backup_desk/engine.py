@@ -65,8 +65,7 @@ def read_telemetry(path):
             io.check_telemetry_components(path)
             if not io.WINDOWS: return read_json(path)
             try:
-                with io.win_open(path,0x80000000,7,3,0x00200000 | 0x80,'rb') as f:
-                    return json.loads(b''.join(iter(lambda:f.read(256*1024), b'')).decode('utf-8'))
+                return json.loads(io.read_monitor_bytes(path).decode('utf-8'))
             except (OSError,ValueError) as native_error:
                 # Revalidate with the compatible attribute check before using
                 # the ordinary reader. A short read may contend with replacement.
@@ -290,11 +289,10 @@ class Engine:
         self.phase=phase; self.message=message; self.current={}
         d=(self.last_remote or self.last_snapshot or self.snapshot()).copy()
         online=None if not remote else False; live=False; lock_state=None; same_host=False; recent=False
-        reported=False; errors=[]; fresh_inventory=False
+        reported=False; errors=[]; fresh_inventory=False; delayed=False
         if remote:
             try:
-                io.check_telemetry_components(self.store.meta/'project.json')
-                marker=read_json(self.store.meta/'project.json')
+                marker=read_telemetry(self.store.meta/'project.json')
                 if marker==self.profile.identity:
                     online=True
                     r=None; a=None
@@ -306,6 +304,7 @@ class Engine:
                                 else: a=value
                             elif value is not None: errors.append(f'{name}: esquema de estado no válido')
                         except (OSError,ValueError,TypeError) as ex: errors.append(f'{name}: {ex}')
+                    inventory_recent=self._recent_telemetry('inventory',r) if r is not None else False
                     if r is not None:
                         d=r.copy(); fresh_inventory=True; self.last_remote=r.copy()
                     d['shared']=True
@@ -320,32 +319,40 @@ class Engine:
                         if heartbeat_recent: d['heartbeat_time']=a.get('time',0)
                         # An older heartbeat must not override a terminal status
                         # written by its same session, or a more recent inventory.
+                        # A stale but newer heartbeat is historical only.
                         same_session=r is not None and all(a.get(k)==r.get(k) for k in ('session','host','client_id'))
                         newer=r is None or float(a.get('time',0))>=float(r.get('time',0))
-                        if heartbeat_recent and (newer or self._remote_observations['heartbeat'][2] and not same_session):
+                        if (heartbeat_recent and (newer or self._remote_observations['heartbeat'][2] and not same_session)) or (newer and not inventory_recent):
                             heartbeat_used=True
                             d.update({k:a[k] for k in ('phase','message','current','time','scan_count','rates','host','client_id','session','estimated_seconds','estimated_missing') if k in a})
                             d['heartbeat_time']=a.get('time',0)
                             d['inventory_lagging']=bool(not fresh_inventory or not same_session or a.get('inventory_time',0)>d['inventory_time'] or a.get('inventory_publish_error') or float(a.get('time',0))-float(r.get('time',0) if r else 0)>STATUS_TTL)
                             if a.get('inventory_publish_error'): errors.append('Publicación remota: '+str(a['inventory_publish_error']))
-                            recent=d.get('phase') in LIVE_PHASES
+                            recent=heartbeat_recent and d.get('phase') in LIVE_PHASES
+                    if heartbeat_used:
+                        self.last_remote=d.copy()
                     if not heartbeat_used:
-                        recent=self._recent_telemetry('inventory',r) and r.get('phase') in LIVE_PHASES if r is not None else False
+                        recent=inventory_recent and r.get('phase') in LIVE_PHASES if r is not None else False
                     remote_id=d.get('client_id')
                     same_host=(remote_id==self.client_id if remote_id and self.client_id else str(d.get('host','')).casefold()==socket.gethostname().casefold())
                     reported=recent and not same_host and bool(d.get('host'))
-                    if recent:
+                    # Old live telemetry is historical, but a currently occupied lock
+                    # warrants a distinct delayed state instead of claiming no activity.
+                    candidate=not same_host and bool(d.get('host')) and d.get('phase') in LIVE_PHASES
+                    if recent or candidate:
                         lock_state=True if lock_busy else io.project_lock_held(self.store.meta/'lock')
                         if lock_state is None: errors.append('Bloqueo SMB: comprobación no disponible')
                     live=reported and lock_state is True
+                    delayed=bool(candidate and not recent and lock_state is True)
+                    if delayed: errors.append('Telemetría remota atrasada; el bloqueo SMB sigue ocupado')
                 else: errors.append('La identidad del respaldo no coincide o aún no está inicializado')
             except (OSError,ValueError,TypeError) as ex:
                 online=False; errors.append(str(ex))
             error='; '.join(errors)
             if error and error!=self._observer_error: LOG.warning('Monitor NAS %s: %s',self.profile.name,error)
             self._observer_error=error or None
-        d.update({'local_phase':phase,'local_message':message,'source':str(self.source or ''),'destination':str(self.profile.destination),'stale':not live,'nas_online':online,'remote_active':live,'remote_reported':reported,'lock_busy':lock_busy or lock_state is True,'lock_observation':lock_state,'monitor_error':'; '.join(errors),'inventory_read_ok':fresh_inventory})
-        announced_phase=d.get('phase') if reported else None
+        d.update({'local_phase':phase,'local_message':message,'source':str(self.source or ''),'destination':str(self.profile.destination),'stale':not live,'nas_online':online,'remote_active':live,'remote_reported':reported or delayed,'remote_delayed':delayed,'lock_busy':lock_busy or lock_state is True,'lock_observation':lock_state,'monitor_error':'; '.join(errors),'inventory_read_ok':fresh_inventory})
+        announced_phase=d.get('phase') if reported or delayed else None
         d['remote_phase']=announced_phase
         if live:
             d['phase']='Actividad remota: '+str(d.get('phase','Activo'))
@@ -355,7 +362,12 @@ class Engine:
             if lock_busy:
                 d['phase']='Esperando bloqueo de la NAS'
                 d['message']='El último estado pertenece a este equipo. El bloqueo SMB sigue ocupado; se reintentará sin borrar parciales ni forzar el desbloqueo.' if same_host else 'Bloqueo SMB ocupado; no se ha confirmado un equipo activo. Se reintentará automáticamente.'
-            if reported:
+            if delayed:
+                d['phase']='Actividad remota sin actualizar: '+str(announced_phase)
+                d['message']+=f" · {d.get('host')}: último estado registrado; bloqueo ocupado, actividad actual sin confirmar."
+            elif remote and online and errors and not fresh_inventory and not reported and not lock_busy:
+                d['phase']='Esperando telemetría NAS'
+            elif reported:
                 if not lock_busy: d['phase']='Actividad remota sin confirmar: '+str(announced_phase or 'Activo')
                 d['message']+=f" · {d.get('host')}: actividad anunciada, bloqueo no confirmado."
         if remote and online and not fresh_inventory: d['message']+=' · No se pudo leer el inventario NAS.'

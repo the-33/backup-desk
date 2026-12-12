@@ -561,11 +561,9 @@ def test_windows_telemetry_falls_back_to_previous_reader(tmp_path,monkeypatch):
     from contextlib import contextmanager
     path=tmp_path/'status.json';eng.atomic_json(path,{'schema':1,'phase':'Copiando','time':123})
     monkeypatch.setattr(io,'WINDOWS',True)
-    @contextmanager
     def unsupported(*args):
         raise OSError('SMB server rejects requested open flags')
-        yield
-    monkeypatch.setattr(io,'win_open',unsupported)
+    monkeypatch.setattr(io,'read_monitor_bytes',unsupported)
     assert eng.read_telemetry(path)['phase']=='Copiando'
     assert eng.read_telemetry(tmp_path/'missing.json') is None
     path.write_text('{invalid',encoding='utf-8')
@@ -668,14 +666,13 @@ def test_legacy_smb_lstat_failure_does_not_hide_remote_telemetry(project,monkeyp
         return real_is_link(path)
     def attributes(path):
         attribute_checks.append(path.name);return 0x80
-    @contextmanager
     def unsupported(*args):
+        if args[0].name=='project.json': return args[0].read_bytes()
         native_errors.append(args[0].name);raise OSError(22,'Invalid handle')
-        yield
     monkeypatch.setattr(io,'WINDOWS',True)
     monkeypatch.setattr(io,'is_link',invalid_handle)
     monkeypatch.setattr(io,'telemetry_attributes',attributes)
-    monkeypatch.setattr(io,'win_open',unsupported)
+    monkeypatch.setattr(io,'read_monitor_bytes',unsupported)
     monkeypatch.setattr(io,'project_lock_held',lambda _:True)
     events=[];reader=eng.Engine(p,events.append,client_id='reader')
     reader.observe_without_disk();d=events[-1]
@@ -722,3 +719,61 @@ def test_priority_changes_reorder_ready_queue_without_interruption(project):
     for name in order:
         assert (p.destination/name).read_bytes()==(src/name).read_bytes()
         assert e.store.get(name)['sha256']==hashlib.sha256((src/name).read_bytes()).hexdigest()
+
+
+def test_stale_remote_telemetry_with_lock_is_not_live(project):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    snap=read_json(writer.store.snapshot)
+    snap.update(phase='Copiando',host='PC-WRITER',time=time.time()-100,current={'file':'next.mov','phase':'Copiando','bytes':1,'total':10})
+    eng.atomic_json(writer.store.snapshot,snap)
+    eng.atomic_json(writer.store.activity,snap)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.observe_without_disk();d=events[-1]
+        assert d['remote_delayed'] and d['remote_reported'] and d['stale'] and not d['remote_active']
+        assert d['lock_observation'] is True and d['complete']==1 and 'sin actualizar' in d['phase']
+        eng.atomic_json(writer.store.activity,{**snap,'time':time.time()})
+        reader.observe_without_disk();assert events[-1]['remote_active'] and not events[-1]['remote_delayed']
+    reader.observe_without_disk();assert not events[-1]['remote_active'] and not events[-1]['remote_delayed']
+
+
+def test_failed_telemetry_keeps_last_remote_state_but_not_live(project,monkeypatch):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    snap=read_json(writer.store.snapshot);snap.update(phase='Copiando',host='PC-WRITER',time=time.time(),current={'file':'next.mov','phase':'Copiando'})
+    eng.atomic_json(writer.store.activity,snap)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.observe_without_disk();assert events[-1]['remote_active']
+        original=eng.read_telemetry
+        def fail(path):
+            if path.name in ('activity.json','status.json'):raise OSError('SMB read interrupted')
+            return original(path)
+        monkeypatch.setattr(eng,'read_telemetry',fail)
+        reader.observe_without_disk();d=events[-1]
+        assert d['remote_delayed'] and d['stale'] and not d['remote_active']
+        assert d['current']['file']=='next.mov' and d['complete']==1
+        assert not d['inventory_read_ok'] and 'SMB read interrupted' in d['monitor_error']
+    reader.observe_without_disk();assert not events[-1]['remote_delayed']
+
+
+@pytest.mark.skipif(not io.WINDOWS,reason='native Win32 handles')
+def test_native_monitor_read_and_lock_probe(tmp_path):
+    path=tmp_path/'status.json';payload=b'x'*300000;path.write_bytes(payload)
+    assert io.read_monitor_bytes(path)==payload
+    assert io.project_lock_held(path) is False
+    with io.project_lock(path):
+        assert io.project_lock_held(path) is True
+    assert io.project_lock_held(path) is False
+
+
+def test_stale_heartbeat_only_and_terminal_state(project):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    snap=read_json(writer.store.snapshot);writer.store.snapshot.unlink()
+    snap.update(phase='Copiando',host='PC-WRITER',time=time.time()-100)
+    eng.atomic_json(writer.store.activity,snap)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.observe_without_disk();assert events[-1]['remote_delayed'] and not events[-1]['remote_active']
+        # Terminal data is not retained as a live/delayed transfer.
+        eng.atomic_json(writer.store.activity,{**snap,'phase':'Al día','time':snap['time']+1})
+        reader.observe_without_disk();assert not events[-1]['remote_delayed'] and not events[-1]['remote_active']
