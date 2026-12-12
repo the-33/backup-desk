@@ -58,6 +58,9 @@ def collect(output: Path, repo: str, commit: str, upstream_notices=False) -> Non
     if shiboken6.__version__ != pyside:
         raise ValueError('PySide6 and Shiboken6 versions differ; review source mapping')
     links = source_links(qt, pyside, python, installer)
+    if md.version('pathspec') != '1.1.1':
+        raise ValueError('Unreviewed pathspec version')
+    links['pathspec (MPL-2.0)'] = 'https://pypi.org/project/pathspec/1.1.1/#files'
     if repo and not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
         raise ValueError('Invalid repository')
     if commit and not re.fullmatch(r'[0-9a-f]{40}', commit):

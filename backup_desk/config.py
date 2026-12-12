@@ -162,10 +162,11 @@ class Profile:
         meta=metadata_dir(dest)
         marker=meta/'project.json'; io.check_components(marker)
         d=read_json(marker)
-        if not isinstance(d,dict) or d.get('schema')!=1: raise ValueError('No se encontró un respaldo inicializado por la aplicación.')
+        if not isinstance(d,dict) or d.get('schema') not in (1,2): raise ValueError('No se encontró un respaldo inicializado por la aplicación.')
         name=dest.name[:-7]
         p=cls(uuid.uuid4().hex,name,d['volume_id'],d['source_rel'],name,str(dest.parent),destination_volume_id=cls.destination_binding(dest.parent)).validate()
-        if p.identity!=d: raise ValueError('La carpeta no coincide con el perfil registrado en la NAS.')
+        from .policy import identity_matches
+        if not identity_matches(p.identity,d): raise ValueError('La carpeta no coincide con el perfil registrado en la NAS.')
         io.check_components(meta/'disk.json')
         disk=read_json(meta/'disk.json',{})
         if disk: p=cls(**{**asdict(p),'hardware_id':disk['hardware_id']}).validate()

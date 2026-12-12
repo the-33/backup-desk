@@ -962,3 +962,35 @@ def test_destination_overlap_rejected(project):
     src,_,p=project;put(src,'clip',b'data');events=[]
     e=new(replace(p,destination_base=str(src)),events.append);e.cycle()
     assert 'solapan' in events[-1]['message'] and not (src/(p.folder_name+'_BACKUP')).exists()
+
+
+def test_retroactive_moved_file_held_without_second_upload(project):
+    from backup_desk.metrics import inventory_only
+    src,_,p=project; f=put(src,'MAKING_OF/clip.mov',b'unique content'); writer=new(p); ready(writer)
+    moved=src/'MAKING_OF/DIA_1/clip.mov';moved.parent.mkdir();f.rename(moved)
+    ready(writer)
+    plan=writer.last_snapshot['reconciliation']
+    assert plan['moves'][0]['old']==['MAKING_OF/clip.mov'] and plan['moves'][0]['new']==['MAKING_OF/DIA_1/clip.mov']
+    assert not inventory_only(writer.last_snapshot)
+    assert writer.entries[0].state=='Movimiento pendiente'
+    assert (p.destination/'MAKING_OF/clip.mov').read_bytes()==b'unique content'
+    assert not (p.destination/'MAKING_OF/DIA_1/clip.mov').exists()
+
+
+def test_shared_ignore_retroactive_and_inclusion_override(project):
+    from backup_desk.policy import Policy,save_policy
+    from backup_desk.metrics import inventory_only
+    src,_,p=project; put(src,'old.xml',b'previous backup');writer=new(p);ready(writer)
+    (src/'old.xml').unlink()
+    put(src,'.gitignore',b'cache/\n')
+    put(src,'cache/keep.xml',b'include')
+    put(src,'cache/drop.mov',b'exclude')
+    with io.project_lock(writer.store.meta/'lock') as lock:
+        lease=eng.Lease(lock)
+        save_policy(writer.store.meta,p.identity,Policy(respect_gitignore=True,bckignore='*.xml\n!/cache/keep.xml'),lambda:lease.check(force=True),expected=Policy())
+    ready(writer)
+    assert (p.destination/'old.xml').exists() and 'old.xml' in writer.last_snapshot['excluded_paths']
+    assert not inventory_only(writer.last_snapshot)
+    assert (p.destination/'cache/keep.xml').read_bytes()==b'include'
+    assert not (p.destination/'cache/drop.mov').exists()
+    assert Profile.from_backup(str(p.destination)).identity==p.identity

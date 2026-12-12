@@ -10,6 +10,9 @@ from . import platform_io as io
 from .checkpoints import Journal, write_all, flush
 from .metrics import TransferMetrics, estimate_info
 from .priorities import queue_order
+from .policy import Policy, identity_matches, load_policy
+from .ignore_rules import IgnoreRules
+from .reconciliation import plan_reconciliation, record_size
 from .telemetry import Observation, PollSlot, LatestPublisher
 from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
 
@@ -198,6 +201,7 @@ class Engine:
         self.metrics=TransferMetrics(initial_metrics); self.directories=set(); self.last_estimate=None; self.last_estimate_missing=[]; self._published_inventory_time=0.; self._inventory_publish_error=""; self._remote_observations={}
         self.scan_count=0; self.scan_started=0.; self.scan_duration=0.; self._activity={}; self._running=False; self._merged_at=0.; self.local_probe=None; self.wake_discovery=threading.Event(); self._scan_previous=None; self._observer_error=None
         self._poll_slots={}; self._remote_cache={}; self._publisher=None; self._observer_epoch=0; self._reconciling=False; self._writer_blocked_until=0.; self._monitor_reads={}; self._monitor_success={}
+        self.policy=Policy(); self.excluded=set(); self.reconciliation={}; self._move_digests={}; self._needs_reconciliation=False
         self.block=profile.transfer_block_mib*1024*1024 if profile.transfer_block_mib else BLOCK
     def check(self):
         if self.stop.is_set() or self.paused.is_set(): raise Interrupted()
@@ -222,9 +226,14 @@ class Engine:
             for group in (['(raíz)'] if not parts else ['/'.join(parts[:i]) for i in range(1,len(parts)+1)]):
                 g=groups.setdefault(group,{'path':group,'bytes':0,'verified':0,'files':0,'done':0}); g['bytes']+=e.size; g['verified']+=e.size if ok else 0; g['files']+=1; g['done']+=int(ok)
         result={'schema':1,'project':self.profile.name,'phase':self.phase,'message':self.message,'host':socket.gethostname(),'time':time.time(),'scan_time':self.last_scan,'source':str(self.source or ''),'destination':str(self.profile.destination),'files':len(entries),'complete':complete,'bytes':total,'verified':verified,'conflicts':conflicts,'states':states,'groups':sorted(groups.values(),key=lambda g:g['path'].casefold()),'group_schema':2,'current':dict(self.current),'errors':self.scan_errors[:100],'rows':[vars(e).copy() for e in entries],'backups':list((self.store.catalog or {}).values()),'session':self.session,'client_id':self.client_id,'shared':False,'nas_online':True if self.lease else None,'scan_count':self.scan_count,'scan_duration':self.scan_duration,'scan_elapsed':time.monotonic()-self.scan_started if self.scan_started else 0,'rates':self.metrics.rates.copy(),'source_inventory_complete':bool(self.source and self.last_scan and not self.scan_errors),'inventory_time':time.time()}
+        result['excluded_paths']=sorted(self.excluded,key=str.casefold)
+        result['reconciliation']=self.reconciliation
+        if self._needs_reconciliation or self.reconciliation.get('complete') is False or (discovery and discovery[0]==str(self.source) and discovery[1]>self.last_scan and {e.rel.casefold():e.sig for e in self.entries}!={k:e.sig for k,e in discovery[2].items()}):
+            result['source_inventory_complete']=False
+            result['reconciliation']={'complete':False}
         if self._scan_previous is not None:
             # This is presentation only, never input to queue or verification.
-            for k in ('files','complete','bytes','verified','conflicts','states','groups','rows','backups','scan_time','inventory_time','source_inventory_complete'):
+            for k in ('files','complete','bytes','verified','conflicts','states','groups','rows','backups','scan_time','inventory_time','source_inventory_complete','excluded_paths','reconciliation'):
                 if k in self._scan_previous: result[k]=self._scan_previous[k]
             result['group_schema']=self._scan_previous.get('group_schema',1)
             result['inventory_time']=self._scan_previous.get('inventory_time',self._scan_previous.get('time',0))
@@ -386,7 +395,7 @@ class Engine:
                 marker_path=self.store.meta/'project.json'
                 marker_obs=self._observe('marker',marker_path,lambda:read_telemetry(marker_path),5,15)
                 marker=marker_obs.value
-                marker_ok=marker==self.profile.identity and marker_obs.duration<=STATUS_TTL
+                marker_ok=identity_matches(self.profile.identity,marker) and marker_obs.duration<=STATUS_TTL
                 self._record_observation('marker',marker_obs,marker_ok)
                 if marker_ok:
                     online=True
@@ -505,11 +514,13 @@ class Engine:
         self.check()
         if self.finish_file.is_set(): raise Interrupted()
     def scan(self):
-        errors=[]; entries=[]; visited=set(); new_seen={}; listing={}; directories=set()
-        root=self.source
+        errors=[]; entries=[]; visited=set(); new_seen={}; listing={}; directories=set(); excluded=set()
+        root=self.source; rules=IgnoreRules(self.policy.bckignore,self.policy.respect_gitignore)
         def walk_error(exc): errors.append(str(exc))
         for base,dirs,files in os.walk(root,followlinks=False,onerror=walk_error):
             self.scan_check(); b=Path(base)
+            rel_dir=b.relative_to(root).as_posix() if b!=root else ""
+            rules.enter(rel_dir,b)
             self.update()
             allowed=[]
             for name in sorted(dirs,key=str.casefold):
@@ -520,8 +531,8 @@ class Engine:
                     allowed.append(name)
                 except OSError as ex: errors.append(f'{p.relative_to(root)}: {ex}')
             dirs[:]=allowed
-            if b!=root:
-                directories.add(b.relative_to(root).as_posix())
+            if b!=root and not rules.decide(rel_dir,True).excluded:
+                directories.add(rel_dir)
                 self.check(); ensure_dir(self.store.dest.joinpath(*b.relative_to(root).parts))
             for name in sorted(files,key=str.casefold):
                 self.scan_check(); self.scan_count+=1; self.message=f'Escaneando · {self.scan_count} archivos examinados'; self.update(); p=b/name; rel=p.relative_to(root).as_posix()
@@ -533,6 +544,8 @@ class Engine:
                     k=rel.casefold()
                     if k in visited: raise OSError('Colisión de nombres sin distinguir mayúsculas')
                     visited.add(k)
+                    if rules.decide(rel).excluded:
+                        excluded.add(k); continue
                     e=Entry(rel,s.st_size,s.st_mtime_ns); entries.append(e)
                     observed=time.monotonic(); old=self.seen.get(k); t=old[1] if old and old[0]==e.sig else observed; new_seen[k]=(e.sig,t)
                     record=(self.store.catalog or {}).get(k)
@@ -550,10 +563,51 @@ class Engine:
                     errors.append(f'{rel}: {ex}')
                     if entries and entries[-1].rel==rel: entries[-1].state='Error'; entries[-1].detail=str(ex)
         if not root.is_dir(): raise OSError('El disco se desconectó durante el escaneo')
+        catalog=self.store.catalog or {}
+        self.excluded={r['rel'] for k,r in catalog.items() if k in excluded or rules.decide(r['rel']).excluded}
         self.entries=entries; self.directories=directories; self.seen=new_seen; self.scan_errors=errors; self.last_scan=time.time()
+        self._needs_reconciliation=False
+        self._plan_reconciliation()
+        self.last_scan=time.time()
         if self.audit_mode:
             self.audit_pending.update(e.rel.casefold() for e in entries); self.audit_mode=False
-        self.audit_pending.intersection_update(visited)
+        self.audit_pending.intersection_update(e.rel.casefold() for e in entries)
+    def _plan_reconciliation(self):
+        cache={}
+        def source_digest(e):
+            if e.state not in DONE and e.state!='Pendiente': return None
+            path=self.source.joinpath(*safe_relative(e.rel).parts)
+            self.scan_check()
+            try:
+                io.check_components(path)
+                with io.stable_reader(path) as f:
+                    io.check_source_handle(f,self.profile.volume_id)
+                    before=os.fstat(f.fileno())
+                    if signature(before)!=e.sig: return None
+                    # Classification-only cache; not evidence authorizing a write.
+                    k=(e.rel.casefold(),e.size,e.mtime,before.st_ctime_ns,before.st_ino)
+                    if k in self._move_digests:
+                        cache[k]=self._move_digests[k]; return cache[k]
+                    self.message=f'Comprobando posible movimiento: {e.rel}'; self.update()
+                    sha,n=digest(f,self.scan_check,block=self.block)
+                    if n!=e.size or signature(os.fstat(f.fileno()))!=e.sig: return None
+                    cache[k]=sha; return sha
+            except LeaseLost: raise
+            except (OSError,ValueError): return None
+        self.reconciliation=plan_reconciliation(self.entries,self.store.catalog or {},self.excluded,source_digest,
+                                 complete=not self.scan_errors,detect_moves=self.policy.detect_moves)
+        self._move_digests=cache
+        # Until the transactional executor is implemented, do not recopy a
+        # candidate. Already verified copies stay verified; partials stay intact.
+        held={p.casefold() for group in self.reconciliation['moves'] for p in group['new']}
+        waiting={v['path'].casefold() for v in self.reconciliation['unresolved']}
+        for e in self.entries:
+            if e.state in DONE: continue
+            k=e.rel.casefold()
+            if k in held:
+                e.state='Movimiento pendiente'; e.detail='Coincidencia SHA-256 con un manifiesto de otra ruta; pendiente de verificar el destino y reconciliar'
+            elif k in waiting and e.state in ('Pendiente','Esperando estabilidad'):
+                e.state='Movimiento por comprobar'; e.detail='Posible coincidencia de tamaño; se comprobará el contenido antes de copiar'
     def progress(self,e,phase,n,start,initial=0):
         token=(e.rel,phase,start)
         now=time.monotonic()
@@ -767,7 +821,7 @@ class Engine:
             if self.required_hardware and (len(self.required_hardware)!=64 or any(c not in '0123456789abcdef' for c in self.required_hardware)): raise ValueError('Identidad física compartida no válida')
             self.source=self.profile.resolve(self.required_hardware) if self.required_hardware else self.profile.resolve()
             if str(self.source)!=self._last_source:
-                self.seen.clear(); self.store.catalog=None; self.discovery=None; self._merged_at=0.; self._last_source=str(self.source); self.last_scan=0.; self.directories=set()
+                self.seen.clear(); self.store.catalog=None; self.discovery=None; self._merged_at=0.; self._last_source=str(self.source); self.last_scan=0.; self.directories=set(); self.excluded.clear(); self.reconciliation={}; self._move_digests.clear(); self._needs_reconciliation=False
             if self.paused.is_set(): self.seen.clear(); self.idle('Pausado','Pausa manual. No se iniciarán transferencias.'); return
             if self.source is None: self.idle('Esperando disco','Conecta el volumen y la carpeta de origen registrados.'); return
             src=self.source.resolve(); dst=self.profile.destination.resolve()
@@ -784,7 +838,11 @@ class Engine:
                     self._reset_remote()
                     marker=self.store.meta/'project.json'; saved=read_json(marker)
                     if saved is None: atomic_json(marker,self.profile.identity)
-                    elif saved!=self.profile.identity: raise ValueError('El destino ya está asociado a otro disco/carpeta. No se sobrescribirá.')
+                    elif not identity_matches(self.profile.identity,saved): raise ValueError('El destino ya está asociado a otro disco/carpeta. No se sobrescribirá.')
+                    policy=load_policy(self.store.meta,saved or self.profile.identity,self.profile.identity)
+                    if policy.modified!='keep_both' or policy.deleted=='delete': raise ValueError('Política pendiente de soporte transaccional en esta compilación de desarrollo')
+                    if policy!=self.policy:
+                        self.policy=policy; self.discovery=None; self.seen.clear(); self._move_digests.clear()
                     disk=read_json(disk_path,{})
                     bound=(disk or {}).get('hardware_id','')
                     if bound and bound!=self.required_hardware: raise ValueError('Ha cambiado la identidad compartida del disco; se volverá a detectar')
@@ -849,6 +907,15 @@ class Engine:
         if not d or d[0]!=str(self.source) or d[1]<=max(self.last_scan,self._merged_at): return False
         self._merged_at=d[1]
         known={e.rel.casefold():e for e in self.entries}
+        changed={k:e.sig for k,e in known.items()}!={k:e.sig for k,e in d[2].items()}
+        if changed and (self.policy.bckignore or self.policy.respect_gitignore):
+            self._needs_reconciliation=True; return False
+        if changed and self.policy.detect_moves:
+            missing_sizes={record_size(r) for k,r in (self.store.catalog or {}).items() if k not in d[2]}
+            if any(e.size in missing_sizes and (k not in known or known[k].sig!=e.sig or known[k].state not in DONE) for k,e in d[2].items()):
+                self._needs_reconciliation=True
+        if changed:
+            self.reconciliation={'complete':False}
         now=time.monotonic()
         for k,observation in d[2].items():
             previous=known.get(k)
@@ -879,7 +946,9 @@ class Engine:
             now=time.monotonic()
             priorities=self.profile.folder_priorities
             if now>=next_refresh or not queue or configured!=priorities:
-                self.merge_discovery(); self.promote_stable()
+                self.merge_discovery()
+                if self._needs_reconciliation: break
+                self.promote_stable()
                 queue=deque(queue_order(self.entries,self.directories,priorities))
                 configured=priorities
                 next_refresh=now+2
@@ -925,24 +994,27 @@ class Engine:
                     if io.WINDOWS:
                         info=io.volume_info(root.anchor)
                         if info['id']!=self.profile.volume_id or (self.required_hardware and info.get('hardware_id')!=self.required_hardware): raise OSError('Disco cambiado')
-                    entries={}; started=time.time(); valid=True
+                    entries={}; started=time.time(); valid=True; policy=self.policy
+                    rules=IgnoreRules(policy.bckignore,policy.respect_gitignore)
                     def walk_error(exc): raise exc
                     for base,dirs,files in os.walk(root,followlinks=False,onerror=walk_error):
                         if self.stop.is_set() or self.finish_file.is_set(): return
                         if self.paused.is_set(): valid=False; break
                         b=Path(base)
+                        rules.enter(b.relative_to(root).as_posix() if b!=root else "",b)
                         dirs[:]=[d for d in dirs if d.casefold() not in RESERVED_META and not io.is_link(b/d)]
                         for name in files:
                             p=b/name
                             try:
                                 if name.casefold() in RESERVED_META or io.is_link(p): continue
                                 rel=p.relative_to(root).as_posix(); safe_relative(rel); st=p.stat(follow_symlinks=False)
+                                if rules.decide(rel).excluded: continue
                                 if stat.S_ISREG(st.st_mode):
                                     k=rel.casefold()
                                     if k in entries: valid=False
                                     else: entries[k]=Entry(rel,st.st_size,st.st_mtime_ns)
                             except (OSError,ValueError): valid=False
-                    if valid and root==self.source and root.is_dir() and not self.paused.is_set(): self.discovery=(str(root),started,entries)
+                    if valid and policy is self.policy and root==self.source and root.is_dir() and not self.paused.is_set(): self.discovery=(str(root),started,entries)
                 except (OSError,ValueError): pass
             self.wake_discovery.wait(5 if root is not None else 2); self.wake_discovery.clear()
     def run(self):

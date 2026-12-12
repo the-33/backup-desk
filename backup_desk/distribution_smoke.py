@@ -59,6 +59,10 @@ def _check(stage):
     from PySide6.QtWidgets import QApplication, QLabel
     from PySide6.QtNetwork import QNetworkAccessManager, QSslSocket
     from .ui import apply_theme, icon, SpeedGraph
+    stage('Checking backup exclusion backend')
+    from .ignore_rules import IgnoreRules
+    rules=IgnoreRules('*.xml\n!/folder/keep.xml\n')
+    assert rules.decide('folder/drop.xml').excluded and not rules.decide('folder/keep.xml').excluded
     stage('Creating QApplication')
     app = QApplication(['Backup Desk distribution self-test'])
     stage('Checking Python TLS and hashes')

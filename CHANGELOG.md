@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — 1.5.0 development, stage A
+
+- Shared versioned policy model with immutable `.bckignore` rule files and atomic policy commits; schema-1 projects retain conservative defaults.
+- Git-style rules and optional nested `.gitignore` evaluation with explicit backup-rule precedence. Excluded historical records remain backed up and are not classified as deleted.
+- Retroactive, advisory SHA-256 reconciliation of historical manifests, including candidate moves, duplicate candidates, unknown/ambiguous matches and actual missing paths. Candidate new uploads are deferred pending the transactional executor.
+- No new destructive operations are enabled in this stage. Policy UI, journaled move/delete/replace execution, conflict tree and real multi-client acceptance tests remain release gates. Do not tag this development stage.
+
 ## 1.4.10 — Storage-independent monitoring and recovery
 
 - Accept local fixed/removable destinations alongside mapped drives and UNC shares. Bind newly created local destinations to their volume ID; keep existing shared identities and metadata namespaces. No VPN or topology-specific dependency.

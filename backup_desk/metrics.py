@@ -102,4 +102,9 @@ def inventory_only(snapshot):
     """A complete local inventory establishes absence; a NAS manifest alone doesn't."""
     if not snapshot.get('source_inventory_complete') or snapshot.get('rows_truncated'): return []
     present = {r['rel'].casefold() for r in snapshot.get('rows', [])}
+    present.update(p.casefold() for p in snapshot.get('excluded_paths', []))
+    plan=snapshot.get('reconciliation') or {}
+    if plan.get('complete'):
+        present.update(p.casefold() for group in plan.get('moves',[]) for p in group['old'])
+        present.update(p.casefold() for group in plan.get('unresolved',[]) for p in group['old'])
     return [r for r in snapshot.get('backups', []) if r.get('rel') and r['rel'].casefold() not in present]

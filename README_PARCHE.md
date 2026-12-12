@@ -1,36 +1,31 @@
-# Backup Desk 1.4.10 — almacenamiento independiente y recuperación de E/S
+# Backup Desk — 1.5.0-A (desarrollo)
 
-Parche incremental sobre 1.4.9 (incluidos los parches de 1.4.8). No requiere modificar Samba, Tailscale, la Raspberry ni el formato compartido de los respaldos. No contiene archivos reales, credenciales ni binarios.
+Base: 1.4.10, CI validado por el usuario (083fda4). No es una release. La versión interna sigue siendo 1.4.10 hasta terminar la 1.5.0.
 
-## Cambios
+## Incluido
 
-- Destinos locales fijos/extraíbles, unidades de red mapeadas y rutas UNC. Los nuevos perfiles de destino local registran el identificador de volumen; si cambia la letra, se debe seleccionar su nueva ubicación. El origen sigue identificado como volumen local/extraíble, independiente de su letra. Cada ordenador puede abrir el mismo respaldo físico mediante su propia ruta.
-- Canales de lectura de identidad, heartbeat, inventario y bloqueo independientes, con una única consulta pendiente por canal. Las consultas de metadatos bloqueadas no congelan el monitor; se conserva el último estado válido y se indica la incertidumbre. No se convierte una respuesta tardía en prueba de actividad actual.
-- Publicación de inventario asíncrona con una sola instantánea pendiente; el heartbeat ya tiene su propio hilo. Ambas publicaciones se drenan antes de liberar voluntariamente el bloqueo. Durante reconciliación se preserva el inventario compartido anterior. Se mantiene la sustitución atómica; únicamente heartbeat/inventario prescinden de fsync por ser telemetría prescindible.
-- Cualquier error de E/S durante la copia abandona el ciclo de escritura; se preservan el parcial y el error original, y el siguiente ciclo readquiere el bloqueo y reconcilia los manifiestos antes de retomar. No se reutiliza un bloqueo marcado como perdido. Se registran escrituras, flush/fsync y consultas lentas.
-- Los checkpoints SHA-256 de 64 MiB, el hash completo independiente antes de publicación, los manifiestos duraderos, la exclusión mutua y la política de no sobrescritura permanecen. La semántica real de persistencia/locking depende del almacenamiento y de Windows; los sistemas que no respetan estos contratos no son adecuados para concurrencia.
+- Modelo de políticas compartidas y migración explícita de marcador a esquema 2, que los escritores 1.4.x antiguos rechazan. Las reglas se guardan en archivos `.bckignore` inmutables, direccionados por SHA-256, en los metadatos de destino. El marcador es el punto de commit; una actualización concurrente obsoleta se rechaza.
+- Interpretación de reglas de exclusión e inclusión de `.bckignore`, precedencia sobre `.gitignore` anidados y exploración sin podar los directorios que puedan contener excepciones. Patrones sensibles a mayúsculas/minúsculas. El origen no se modifica. Los enlaces y metadatos reservados no se incluyen mediante excepciones.
+- Reconciliación retroactiva no destructiva, utilizando los manifiestos previos y el SHA-256 del origen para identificar candidatos a movimientos o duplicados. Un candidato nuevo permanece pendiente en vez de copiarse otra vez. El destino antiguo y los parciales se conservan. Una coincidencia de contenido no prueba por sí sola el movimiento real; antes de una futura operación debe verificarse también el destino y el bloqueo.
+- Exclusiones históricas no contadas como eliminaciones. Escaneos incompletos no generan un plan de eliminaciones.
+- Dependencia pathspec 1.1.1, MPL-2.0; avisos y enlaces de fuentes actualizados. La prueba de distribución congelada comprueba la ejecución del backend.
 
-## Aplicar y validar (PowerShell)
+## Pendiente antes de la release 1.5.0
+
+- Ejecutor transaccional con recuperación de movimientos, duplicados y parciales, sustituciones verificadas y eliminaciones. Protección efectiva frente a escritores antiguos y revalidación de decisiones y políticas bajo el bloqueo del proyecto. No se han activado estas operaciones.
+- Editor del `.bckignore` y opciones de políticas al crear/editar perfiles. En esta fase solo existe el API interno de políticas; no hay editor ni selector gráfico.
+- Árbol de conflictos desde la raíz en Avisos y errores, selección múltiple, ordenación, desplegables y acciones colectivas; conflictos automáticos de solo lectura y reevaluación dinámica de decisiones. Historial compartido y gestión de errores.
+- Validación de Windows/Qt, auditoría de distribución y prueba real entre ordenadores. Verificar los casos de cambios de red y desconexiones de la 1.4.10.
+
+## Aplicar solo al código de desarrollo (no ejecutar con datos reales)
 
 ```powershell
 Set-Location C:\Projects\BackupDesk
-Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.4.10.zip" -DestinationPath . -Force
+Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.5.0-a.zip" -DestinationPath . -Force
+.\.venv\Scripts\python.exe -m pip install pathspec==1.1.1
+if ($LASTEXITCODE -ne 0) { throw "Instalación fallida: $LASTEXITCODE" }
 .\.venv\Scripts\python.exe -X faulthandler -m pytest -q
 if ($LASTEXITCODE -ne 0) { throw "Pytest ha fallado: $LASTEXITCODE" }
 ```
 
-```powershell
-git status --short
-git diff --check
-git add -A
-git diff --cached --stat
-git commit -m "feat: make storage access independent and recover safely from I/O failures"
-git push origin main
-gh run watch --exit-status
-```
-
-## Validación de aceptación
-
-Antes de etiquetar/publicar, comprobar CI. Tras compilar y auditar la release, actualizar ambos clientes, comprobar la copia y el monitor de manera sostenida, preferentemente con datos sintéticos en un respaldo aislado. Verificar que cambiar de red o perder acceso temporalmente produce estado histórico/reintento y que la recuperación no duplica ni sobrescribe archivos, y que un destino local funciona. No desconectar una unidad o la red durante una transferencia de datos irremplazables para probarlo.
-
-El monitor no puede recibir datos nuevos sin acceso al almacenamiento. Una operación SMB bloqueada en Windows puede tardar hasta el timeout del sistema; el parche no fuerza la cancelación de handles ni libera prematuramente el bloqueo. El cliente no puede garantizar que un servidor defectuoso respete locks, fsync o publicaciones atómicas. Las pruebas automatizadas simulan fallos; no reproducen por sí solas el firmware de la NAS real. La interfaz Qt y los handles Win32 requieren validación en Windows.
+La suite Linux reconstruida ha pasado 205 pruebas, 2 omitidas (Qt y Win32 específico). No se ha ejecutado la aplicación contra la NAS ni probado el empaquetado Windows. No etiquetar ni publicar hasta terminar las fases pendientes.
