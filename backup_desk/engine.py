@@ -13,6 +13,7 @@ from .priorities import queue_order
 from .policy import Policy, identity_matches, load_policy
 from .ignore_rules import IgnoreRules
 from .reconciliation import plan_reconciliation, record_size
+from .moves import MoveExecutor, MoveBlocked
 from .telemetry import Observation, PollSlot, LatestPublisher
 from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
 
@@ -183,9 +184,9 @@ class Store:
                 raise ValueError(f'Manifiesto incompatible: {p.name}')
             catalog[d['rel'].casefold()]=d
         self.catalog=catalog
-    def save(self,e,target,sha,conflict=False):
+    def save(self,e,target,sha,conflict=False,*,before_replace=None):
         d={'schema':1,'rel':e.rel,'source':e.sig,'destination':signature(target.stat()),'sha256':sha,'target':target.relative_to(self.dest).as_posix(),'conflict':conflict,'verified_at':time.time(),'computer':socket.gethostname()}
-        p=self.record_path(e.rel); io.check_components(p); atomic_json(p,d)
+        p=self.record_path(e.rel); io.check_components(p); atomic_json(p,d,before_replace=before_replace)
         if self.catalog is not None: self.catalog[e.rel.casefold()]=d
         return d
 
@@ -597,8 +598,7 @@ class Engine:
         self.reconciliation=plan_reconciliation(self.entries,self.store.catalog or {},self.excluded,source_digest,
                                  complete=not self.scan_errors,detect_moves=self.policy.detect_moves)
         self._move_digests=cache
-        # Until the transactional executor is implemented, do not recopy a
-        # candidate. Already verified copies stay verified; partials stay intact.
+        # Do not recopy a candidate until verified and committed.
         held={p.casefold() for group in self.reconciliation['moves'] for p in group['new']}
         waiting={v['path'].casefold() for v in self.reconciliation['unresolved']}
         for e in self.entries:
@@ -608,6 +608,27 @@ class Engine:
                 e.state='Movimiento pendiente'; e.detail='Coincidencia SHA-256 con un manifiesto de otra ruta; pendiente de verificar el destino y reconciliar'
             elif k in waiting and e.state in ('Pendiente','Esperando estabilidad'):
                 e.state='Movimiento por comprobar'; e.detail='Posible coincidencia de tamaño; se comprobará el contenido antes de copiar'
+    def _execute_moves(self):
+        if not self.reconciliation.get('complete'): return
+        executor=MoveExecutor(self); remaining=[]; completed=[]
+        entries={e.rel.casefold():e for e in self.entries}
+        for group in self.reconciliation['moves']:
+            if not group.get('unique'):
+                remaining.append(group); continue
+            e=entries[group['new'][0].casefold()]
+            self.message=f'Reconciliando movimiento: {e.rel}'; self.update()
+            try: tx=executor.execute(group,e)
+            except MoveBlocked as ex:
+                remaining.append({**group,'reason':str(ex)})
+                if e.state not in DONE: e.state='Movimiento pendiente'; e.detail=str(ex)
+                continue
+            e.state='Verificado'; e.detail=''; self.audit_pending.discard(e.rel.casefold())
+            completed.append({'old':tx['old'],'new':tx['new'],'duplicate':tx['duplicate']})
+            LOG.info('Movimiento reconciliado %s -> %s (duplicado: %s)',tx['old'],tx['new'],tx['duplicate'])
+        self.reconciliation['moves']=remaining; self.reconciliation['completed_moves']=completed
+        done_paths={x['new'].casefold() for x in completed}
+        self.reconciliation['modified']=[p for p in self.reconciliation['modified'] if p.casefold() not in done_paths]
+
     def progress(self,e,phase,n,start,initial=0):
         token=(e.rel,phase,start)
         now=time.monotonic()
@@ -864,8 +885,10 @@ class Engine:
                             self.scan_check(); manifest_count+=1
                             self.message=f'Cargando manifiestos NAS · {manifest_count} examinados'; self.update()
                         self.store.load_catalog(manifest_progress)
+                        MoveExecutor(self).recover()
                         if self.audit.is_set(): self.audit.clear(); self.audit_mode=True
                         self.message='Buscando archivos nuevos o modificados'; self.update(force=True); self.scan()
+                        self._execute_moves()
                         self.scan_duration=time.monotonic()-self.scan_started; self.scan_started=0.; self._scan_previous=None; self._reconciling=False
                         LOG.info('Escaneo %s: %s archivos en %.2f s',self.profile.name,self.scan_count,self.scan_duration)
                         self.phase='Preparado'; self.message='Procesando cola de archivos'; self.update(force=True,publish=True)

@@ -964,17 +964,20 @@ def test_destination_overlap_rejected(project):
     assert 'solapan' in events[-1]['message'] and not (src/(p.folder_name+'_BACKUP')).exists()
 
 
-def test_retroactive_moved_file_held_without_second_upload(project):
+def test_retroactive_moved_file_without_second_upload(project,monkeypatch):
     from backup_desk.metrics import inventory_only
     src,_,p=project; f=put(src,'MAKING_OF/clip.mov',b'unique content'); writer=new(p); ready(writer)
     moved=src/'MAKING_OF/DIA_1/clip.mov';moved.parent.mkdir();f.rename(moved)
+    monkeypatch.setattr(writer,'copy_file',lambda *a,**k:pytest.fail('Reupload'))
     ready(writer)
     plan=writer.last_snapshot['reconciliation']
-    assert plan['moves'][0]['old']==['MAKING_OF/clip.mov'] and plan['moves'][0]['new']==['MAKING_OF/DIA_1/clip.mov']
+    assert not plan['moves'] and plan['completed_moves'][0]['old']=='MAKING_OF/clip.mov'
     assert not inventory_only(writer.last_snapshot)
-    assert writer.entries[0].state=='Movimiento pendiente'
-    assert (p.destination/'MAKING_OF/clip.mov').read_bytes()==b'unique content'
-    assert not (p.destination/'MAKING_OF/DIA_1/clip.mov').exists()
+    assert writer.entries[0].state=='Verificado'
+    assert not (p.destination/'MAKING_OF/clip.mov').exists()
+    assert (p.destination/'MAKING_OF/DIA_1/clip.mov').read_bytes()==b'unique content'
+    assert writer.store.get('MAKING_OF/clip.mov') is None
+    assert writer.store.get('MAKING_OF/DIA_1/clip.mov')['sha256']==hashlib.sha256(b'unique content').hexdigest()
 
 
 def test_shared_ignore_retroactive_and_inclusion_override(project):
@@ -994,3 +997,94 @@ def test_shared_ignore_retroactive_and_inclusion_override(project):
     assert (p.destination/'cache/keep.xml').read_bytes()==b'include'
     assert not (p.destination/'cache/drop.mov').exists()
     assert Profile.from_backup(str(p.destination)).identity==p.identity
+
+
+def test_move_duplicate_already_published_by_old_version(project,monkeypatch):
+    src,_,p=project; f=put(src,'old/clip.mov',b'unique content'); w=new(p); ready(w)
+    dest=src/'new/clip.mov'; dest.parent.mkdir(); f.rename(dest)
+    # Model an earlier version having published and registered the duplicate.
+    duplicate=put(p.destination,'new/clip.mov',dest.read_bytes())
+    st=dest.stat(); w.store.save(eng.Entry('new/clip.mov',st.st_size,st.st_mtime_ns),duplicate,hashlib.sha256(dest.read_bytes()).hexdigest())
+    monkeypatch.setattr(w,'copy_file',lambda *a,**k:pytest.fail('Reupload'))
+    ready(w)
+    assert not (p.destination/'old/clip.mov').exists()
+    assert duplicate.read_bytes()==b'unique content'
+    assert w.store.get('old/clip.mov') is None
+    history=list((w.store.meta/'moves/history').glob('*.json')); assert len(history)==1
+    rec=read_json(history[0]); assert rec['duplicate']
+    assert (p.destination/rec['recovery_copy']).read_bytes()==b'unique content'
+    assert read_json(w.store.meta/'project.json')['schema']==2
+
+
+@pytest.mark.parametrize('point',['rename','new_record','history'])
+def test_move_recovery_after_interruption(project,monkeypatch,point):
+    from backup_desk import moves
+    src,_,p=project; f=put(src,'old.mov',b'unique content'); w=new(p); ready(w)
+    f.rename(src/'new.mov')
+    w.cycle(); w.seen={k:(s,time.monotonic()-100) for k,(s,t) in w.seen.items()}
+    with monkeypatch.context() as m:
+        if point=='rename':
+            original=io.publish_no_replace
+            def fail(a,b):
+                original(a,b)
+                if b==p.destination/'new.mov': raise OSError('lost after rename')
+            m.setattr(io,'publish_no_replace',fail)
+        elif point=='new_record':
+            original=eng.Store.save
+            def fail(self,*a,**kw):
+                result=original(self,*a,**kw)
+                if a[0].rel=='new.mov': raise OSError('lost after manifest')
+                return result
+            m.setattr(eng.Store,'save',fail)
+        else:
+            original=moves.atomic_json
+            def fail(path,*a,**kw):
+                if path.parent.name=='history': raise OSError('lost before history')
+                return original(path,*a,**kw)
+            m.setattr(moves,'atomic_json',fail)
+        w.cycle()
+    pending=w.store.meta/'moves/pending.json'
+    assert pending.exists() and (p.destination/'new.mov').read_bytes()==b'unique content'
+    assert not (p.destination/'old.mov').exists()
+    other=new(p); monkeypatch.setattr(other,'copy_file',lambda *a,**k:pytest.fail('Reupload'))
+    ready(other)
+    assert not pending.exists() and other.store.get('old.mov') is None
+    assert other.store.get('new.mov')['sha256']==hashlib.sha256(b'unique content').hexdigest()
+    assert len(list((other.store.meta/'moves/history').glob('*.json')))==1
+
+
+@pytest.mark.parametrize('mode',['corrupt','collision','ambiguous'])
+def test_unsafe_move_keeps_original(project,monkeypatch,mode):
+    src,_,p=project; f=put(src,'old.mov',b'abc'); w=new(p); ready(w); f.rename(src/'new.mov')
+    if mode=='corrupt': (p.destination/'old.mov').write_bytes(b'bad')
+    if mode=='collision': put(p.destination,'new.mov',b'bad')
+    if mode=='ambiguous': put(src,'new2.mov',b'abc')
+    monkeypatch.setattr(w,'copy_file',lambda *a,**k:pytest.fail('Reupload'))
+    ready(w)
+    assert (p.destination/'old.mov').exists() and w.store.get('old.mov') is not None
+    assert w.last_snapshot['reconciliation']['moves']
+    assert not (w.store.meta/'moves/pending.json').exists()
+    if mode=='collision': assert (p.destination/'new.mov').read_bytes()==b'bad'
+
+
+def test_move_partial_preserved_and_no_repeat(project,monkeypatch):
+    src,_,p=project; f=put(src,'old.mov',b'abcdef'); w=new(p); ready(w); f.rename(src/'new.mov')
+    part=put(w.store.parts,eng.key('new.mov')+'.part',b'abc')
+    hints=put(w.store.parts,eng.key('new.mov')+'.checkpoints',b'old hints')
+    monkeypatch.setattr(w,'copy_file',lambda *a,**k:pytest.fail('Reupload'))
+    ready(w); ready(w)
+    assert (p.destination/'new.mov').read_bytes()==b'abcdef'
+    assert part.read_bytes()==b'abc' and hints.read_bytes()==b'old hints'
+    assert len(list((w.store.meta/'moves/history').glob('*.json')))==1
+    assert not w.last_snapshot['reconciliation']['moves']
+
+
+def test_move_disabled_keeps_previous_path(project):
+    from backup_desk.policy import Policy,save_policy
+    src,_,p=project; f=put(src,'old.mov',b'abc'); w=new(p); ready(w); f.rename(src/'new.mov')
+    with io.project_lock(w.store.meta/'lock') as lock:
+        lease=eng.Lease(lock)
+        save_policy(w.store.meta,p.identity,Policy(detect_moves=False),lambda:lease.check(force=True),expected=Policy())
+    ready(w)
+    assert (p.destination/'old.mov').read_bytes()==(p.destination/'new.mov').read_bytes()==b'abc'
+    assert not (w.store.meta/'moves/pending.json').exists()

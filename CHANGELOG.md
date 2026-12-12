@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased — 1.5.0 development, stage A
+## Unreleased — 1.5.0 development, stage B
+
+- Execute unique, canonical, SHA-256-confirmed moves under the exclusive lease, using a persistent intent and no-replace namespace changes. Recover interrupted moves before normal scanning and transfer.
+- Reconcile already published duplicates by preserving redundant content in the internal recovery area, with a persistent history. Leave ambiguous matches, conflicting manifests and partials untouched.
+- Switch the shared marker to schema 2 before the first move, blocking incompatible public clients. Automatic deletion/replacement and conflict/policy UI remain release gates.
+
+### Stage A
 
 - Shared versioned policy model with immutable `.bckignore` rule files and atomic policy commits; schema-1 projects retain conservative defaults.
 - Git-style rules and optional nested `.gitignore` evaluation with explicit backup-rule precedence. Excluded historical records remain backed up and are not classified as deleted.

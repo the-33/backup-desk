@@ -1,31 +1,17 @@
-# Backup Desk — 1.5.0-A (desarrollo)
+# Backup Desk — 1.5.0, fase B (desarrollo)
 
-Base: 1.4.10, CI validado por el usuario (083fda4). No es una release. La versión interna sigue siendo 1.4.10 hasta terminar la 1.5.0.
+Base obligatoria: parche 1.5.0-a validado. Versión interna todavía 1.4.10. No etiquetar ni distribuir esta compilación contra respaldos reales.
 
-## Incluido
+## Cambios
+- El motor ejecuta coincidencias únicas de movimientos históricos bajo bloqueo exclusivo, tras verificar SHA-256 del origen y del respaldo anterior; la publicación es sin sobrescritura y se comprueba el contenido en la nueva ruta.
+- Intención persistente `moves/pending.json` dentro de los metadatos del proyecto. Se recupera antes de escanear tras readquirir el bloqueo. Se registra primero el manifiesto nuevo y luego se retira el anterior; el historial queda en `moves/history/`.
+- En duplicados ya publicados, la copia redundante se traslada a `moves/duplicates/<id>/` (sin borrarla). El espacio ocupado no se recupera todavía. No tocar manualmente estos archivos ni los registros de intención.
+- Se conservan parciales y checkpoints antiguos, así como directorios vacíos. Los casos ambiguos, colisiones de contenido y manifiestos de versiones no se reconcilian automáticamente. No se cubren renombrados exclusivamente de mayúsculas/minúsculas en esta fase.
+- La primera operación migra el marcador del proyecto a esquema 2 antes de cambiar rutas; los clientes públicos antiguos no podrán escribir. No restaurar manualmente el esquema anterior.
+- No se habilitan todavía políticas destructivas de eliminación o sobrescritura ni la interfaz de decisiones. Sigue pendiente su implementación y validación conjunta.
 
-- Modelo de políticas compartidas y migración explícita de marcador a esquema 2, que los escritores 1.4.x antiguos rechazan. Las reglas se guardan en archivos `.bckignore` inmutables, direccionados por SHA-256, en los metadatos de destino. El marcador es el punto de commit; una actualización concurrente obsoleta se rechaza.
-- Interpretación de reglas de exclusión e inclusión de `.bckignore`, precedencia sobre `.gitignore` anidados y exploración sin podar los directorios que puedan contener excepciones. Patrones sensibles a mayúsculas/minúsculas. El origen no se modifica. Los enlaces y metadatos reservados no se incluyen mediante excepciones.
-- Reconciliación retroactiva no destructiva, utilizando los manifiestos previos y el SHA-256 del origen para identificar candidatos a movimientos o duplicados. Un candidato nuevo permanece pendiente en vez de copiarse otra vez. El destino antiguo y los parciales se conservan. Una coincidencia de contenido no prueba por sí sola el movimiento real; antes de una futura operación debe verificarse también el destino y el bloqueo.
-- Exclusiones históricas no contadas como eliminaciones. Escaneos incompletos no generan un plan de eliminaciones.
-- Dependencia pathspec 1.1.1, MPL-2.0; avisos y enlaces de fuentes actualizados. La prueba de distribución congelada comprueba la ejecución del backend.
+## Validación
+Pruebas locales Linux sobre la base reconstruida: 214 correctas, 2 omitidas por plataforma (Qt y Win32). Las pruebas de interrupción son simuladas; no certifican persistencia ante caída eléctrica ni comportamiento de una NAS real. Ejecutar pytest en Windows y CI. No usar la compilación de desarrollo en La Espiral.
 
-## Pendiente antes de la release 1.5.0
-
-- Ejecutor transaccional con recuperación de movimientos, duplicados y parciales, sustituciones verificadas y eliminaciones. Protección efectiva frente a escritores antiguos y revalidación de decisiones y políticas bajo el bloqueo del proyecto. No se han activado estas operaciones.
-- Editor del `.bckignore` y opciones de políticas al crear/editar perfiles. En esta fase solo existe el API interno de políticas; no hay editor ni selector gráfico.
-- Árbol de conflictos desde la raíz en Avisos y errores, selección múltiple, ordenación, desplegables y acciones colectivas; conflictos automáticos de solo lectura y reevaluación dinámica de decisiones. Historial compartido y gestión de errores.
-- Validación de Windows/Qt, auditoría de distribución y prueba real entre ordenadores. Verificar los casos de cambios de red y desconexiones de la 1.4.10.
-
-## Aplicar solo al código de desarrollo (no ejecutar con datos reales)
-
-```powershell
-Set-Location C:\Projects\BackupDesk
-Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.5.0-a.zip" -DestinationPath . -Force
-.\.venv\Scripts\python.exe -m pip install pathspec==1.1.1
-if ($LASTEXITCODE -ne 0) { throw "Instalación fallida: $LASTEXITCODE" }
-.\.venv\Scripts\python.exe -X faulthandler -m pytest -q
-if ($LASTEXITCODE -ne 0) { throw "Pytest ha fallado: $LASTEXITCODE" }
-```
-
-La suite Linux reconstruida ha pasado 205 pruebas, 2 omitidas (Qt y Win32 específico). No se ha ejecutado la aplicación contra la NAS ni probado el empaquetado Windows. No etiquetar ni publicar hasta terminar las fases pendientes.
+## Aplicación
+Extraer en la raíz del repositorio sobre fase A. No hay nuevas dependencias. Ejecutar `python -X faulthandler -m pytest -q`, revisar diferencias y realizar commit/push únicamente tras las pruebas correctas.
