@@ -46,6 +46,9 @@ def test_window_layout_and_verification_state(app,tmp_path,monkeypatch):
         window.profiles=[profile];window.current_id=profile.id
         d={'phase':'Verificando temporal NAS','nas_online':True,'current':{'phase':'Verificando temporal NAS','file':'video.mov','bytes':100,'total':200,'speed':20},'bytes':200,'verified':0,'files':1,'complete':0}
         window.snapshots[profile.id]=d;window.render(force=True)
+        import weakref
+        assert isinstance(window.groups._priority_callback,weakref.WeakMethod)
+        assert window.groups._priority_callback().__self__ is window
         assert 'todavía no se muestra en su ruta final' in window.current.text()
         assert window.file_bar.value()==500 and window.global_bar.value()==0
         assert window.metrics['speed'].text()=='—'
@@ -195,7 +198,7 @@ def test_update_progress_respects_tray_and_click(app,tmp_path,monkeypatch):
         assert window.update_bar.value()==40
         window.close_update_progress();window.show()
         window.show_update_progress('Descargando actualización',100,100)
-        assert window.update_dialog.isVisible() and window.update_bar.value()==80
+        assert window.update_dialog is None and window.sidebar_update_bar.isVisible() and window.sidebar_update_bar.value()==80
         window.close_update_progress()
     finally:
         window.timer.stop();window.update_timer.stop();window.accent_timer.stop();window.layout_timer.stop()
@@ -226,20 +229,21 @@ def test_native_row_selection_height_and_outside_click(app,monkeypatch):
     parent.resize(1000,400);parent.show();app.processEvents()
     assert tree.selectionBehavior()==QAbstractItemView.SelectionBehavior.SelectRows
     assert isinstance(tree.itemDelegate(),QStyledItemDelegate)
-    assert type(tree.itemDelegate()).paint is QStyledItemDelegate.paint
+    assert isinstance(tree.itemDelegate(),ui.NativeRowDelegate)
     root=tree.topLevelItem(0);child=root.child(0);deep=child.child(0)
     heights=[tree.visualItemRect(item).height() for item in (root,child,deep)]
     assert heights[0]>=28 and heights[1]>=24 and heights[2]>=20
     assert heights[0]>heights[1]>heights[2]
     tree.setCurrentItem(child,2)
-    assert len(tree.selectionModel().selectedIndexes())==6
+    assert len(tree.selectionModel().selectedIndexes())==7
     ui.fill_tree(tree,[{**g,'verified':2} for g in groups],'profile',{'A','A/B'})
     assert tree.currentColumn()==2 and tree.currentItem().data(0,Qt.ItemDataRole.UserRole)=='A/B'
-    assert len(tree.selectionModel().selectedIndexes())==6
+    assert len(tree.selectionModel().selectedIndexes())==7
     QTest.mouseClick(tree.viewport(),Qt.MouseButton.LeftButton,pos=QPoint(100,tree.viewport().height()-4))
     assert not tree.selectionModel().hasSelection()
     ui.fill_tree(tree,groups,'profile',{'A','A/B'})
     assert not tree.selectionModel().hasSelection()
+    assert tree.currentItem().data(0,Qt.ItemDataRole.UserRole)=='A/B' and tree.currentColumn()==2
     tree.setCurrentItem(tree.topLevelItem(0),0)
     QTest.mouseClick(button,Qt.MouseButton.LeftButton)
     assert not tree.selectionModel().hasSelection()
@@ -348,3 +352,65 @@ app.processEvents()
     assert result.returncode==0, result.stderr
     assert 'Error calling Python override of QObject::eventFilter()' not in result.stderr, result.stderr
     assert 'Traceback (most recent call last)' not in result.stderr, result.stderr
+
+
+def test_folder_priority_dropdown_sort_and_refresh(app):
+    tree=ui.folder_tree();changes=[]
+    groups=[dict(path=path,verified=0,bytes=n,done=0,files=1,nas_only=0) for path,n in [('A',10),('A/Only',5),('B',2),('C',100)]]
+    callback=lambda *args:changes.append(args)
+    ui.fill_tree(tree,groups,'p',{'A'},{'a':2},callback)
+    a=tree._folder_items['A'];only=tree._folder_items['A/Only'];combo=tree.itemWidget(a,6)
+    assert combo.count()==3 and combo.currentIndex()==2 and combo.isEnabled()
+    assert tree.itemWidget(only,6).count()==1 and not tree.itemWidget(only,6).isEnabled()
+    assert not changes
+    combo.setCurrentIndex(1);assert changes==[('p','A',1)]
+    tree.sortItems(2,Qt.SortOrder.DescendingOrder)
+    assert [tree.topLevelItem(i).text(0) for i in range(3)]==['C','A','B']
+    assert a.child(0) is only
+    ui.fill_tree(tree,[{**g,'verified':1} for g in groups],'p',{'A'},{'a':1},callback)
+    assert tree.itemWidget(a,6) is combo and a.isExpanded()
+    assert changes==[('p','A',1)]
+    tree.close()
+
+
+def test_progress_delegate_horizontal_state(app):
+    from PySide6.QtWidgets import QProxyStyle,QStyle,QStyleOptionViewItem
+    from PySide6.QtGui import QImage,QPainter
+    from PySide6.QtCore import QRect
+    class CaptureStyle(QProxyStyle):
+        def __init__(self):super().__init__('Fusion');self.states=[]
+        def drawControl(self,element,option,painter,widget=None):
+            if element==QStyle.ControlElement.CE_ProgressBar:self.states.append(option.state)
+            super().drawControl(element,option,painter,widget)
+    tree=ui.folder_tree();style=CaptureStyle();tree.setStyle(style)
+    ui.fill_tree(tree,[dict(path='A',verified=1,bytes=4,done=0,files=1,nas_only=0)],'p',None)
+    option=QStyleOptionViewItem();option.widget=tree;option.rect=QRect(0,0,200,30)
+    image=QImage(200,30,QImage.Format.Format_ARGB32);painter=QPainter(image)
+    try:tree.itemDelegateForColumn(5).paint(painter,option,tree.indexFromItem(tree.topLevelItem(0),5))
+    finally:painter.end()
+    assert style.states and style.states[-1] & QStyle.StateFlag.State_Horizontal
+    tree.setStyle(app.style());tree.close()
+
+
+def test_folder_priority_callback_does_not_retain_receiver(app):
+    import gc
+    import weakref
+    from shiboken6 import delete
+    changes=[]
+    class Receiver:
+        def change_priority(self,*args):changes.append(args)
+    receiver=Receiver();ref=weakref.ref(receiver)
+    tree=ui.folder_tree()
+    try:
+        groups=[dict(path=path,verified=0,bytes=1,done=0,files=1,nas_only=0) for path in ('A','B')]
+        ui.fill_tree(tree,groups,'p',None,{},receiver.change_priority)
+        combo=tree.itemWidget(tree._folder_items['A'],6)
+        combo.setCurrentIndex(1)
+        assert changes==[('p','A',1)]
+        del receiver
+        gc.collect()
+        assert ref() is None
+        combo.setCurrentIndex(0)
+        assert changes==[('p','A',1)]
+    finally:
+        delete(tree)

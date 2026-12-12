@@ -14,6 +14,7 @@ from . import platform_io as io
 from .engine import Engine, DONE
 from .presentation import size, duration, nas_status, profile_status, tray_summary, tray_badge_pixels, rate_text, total_eta_text, folder_rows
 from .metrics import clean_metrics, inventory_only, current_eta
+from .priorities import folder_counts, effective_priority
 from .notifications import CompletionNotifications, profile_key
 from . import __version__, updater
 from .migration import migrate_local
@@ -103,7 +104,7 @@ class ProfileDialog(QDialog):
                 self.profile=Profile.create(self.src.text(),self.dest.text().strip(),self.name.text().strip(),self.stability.value())
                 if self.old:
                     if self.old.hardware_id and self.profile.hardware_id!=self.old.hardware_id: raise ValueError('El disco seleccionado no coincide con la identidad física del perfil.')
-                    self.profile=replace(self.profile,id=self.old.id,automatic=self.old.automatic)
+                    self.profile=replace(self.profile,id=self.old.id,automatic=self.old.automatic,folder_priorities=self.old.folder_priorities if self.profile.identity==self.old.identity else {})
             self.profile=replace(self.profile,transfer_block_mib=self.block_size.currentData()).validate()
             self.accept()
         except (OSError,ValueError) as e: QMessageBox.warning(self,APP,str(e))
@@ -147,7 +148,7 @@ class Worker:
 
 
 # Native Fusion selection and a global outside-click guard. Clear the active
-# selection without drawing a second, custom accent overlay.
+# row selection, retaining the current index as a visual reference.
 class TableSelectionGuard(QObject):
     def __init__(self,view):
         super().__init__(view)
@@ -156,6 +157,12 @@ class TableSelectionGuard(QObject):
         self._view_ref=weakref.ref(view)
         view.destroyed.connect(self.detach)
         QApplication.instance().installEventFilter(self)
+
+    def repaint(self,*_):
+        ref=getattr(self,'_view_ref',None);view=ref() if ref else None
+        if view is not None and isValid(view):
+            viewport=view.viewport()
+            if viewport is not None and isValid(viewport):viewport.update()
 
     def detach(self):
         self._view_ref=None
@@ -173,11 +180,18 @@ class TableSelectionGuard(QObject):
         view=ref() if ref is not None else None
         if view is None or not isValid(self) or not isValid(view):
             return False
+        viewport=view.viewport()
+        if viewport is None or not isValid(viewport) or view.selectionModel() is None:return False
         if kind in (QEvent.Type.MouseButtonPress,QEvent.Type.NonClientAreaMouseButtonPress):
             inside=(kind==QEvent.Type.MouseButtonPress and watched == view.viewport() and view.indexAt(event.position().toPoint()).isValid())
-            if not inside:view.clearSelection()
+            # Embedded priority editors belong to the same table.
+            if isinstance(watched,QWidget) and view.viewport().isAncestorOf(watched) and watched != view.viewport():
+                inside=True
+            if not inside:
+                view.clearSelection();view.viewport().update()
+                if watched == view.viewport():return True
         elif kind==QEvent.Type.ApplicationDeactivate or (kind==QEvent.Type.ApplicationStateChange and QApplication.applicationState()!=Qt.ApplicationState.ApplicationActive) or (kind==QEvent.Type.WindowDeactivate and watched == view.window()):
-            view.clearSelection()
+            view.clearSelection();view.viewport().update()
         return False
 
 
@@ -185,10 +199,30 @@ def native_row_selection(view):
     view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
     view._selection_guard=TableSelectionGuard(view)
+    view.selectionModel().currentChanged.connect(view._selection_guard.repaint)
 
 
 class NativeRowDelegate(QStyledItemDelegate):
-    """Only the folder hierarchy changes size; native Fusion draws selection."""
+    """Native Fusion rendering with separate row, current and inactive accents."""
+    def cell_option(self,option,index):
+        cell=QStyleOptionViewItem(option);self.initStyleOption(cell,index)
+        view=self.parent();selected=bool(cell.state & QStyle.StateFlag.State_Selected)
+        current=view.currentIndex()==index if isinstance(view,QAbstractItemView) else False
+        if selected or current:
+            pal=QPalette(cell.palette)
+            base=pal.color(QPalette.ColorRole.AlternateBase if cell.features & QStyleOptionViewItem.ViewItemFeature.Alternate else QPalette.ColorRole.Base)
+            accent=pal.color(QPalette.ColorRole.Highlight)
+            color=blend_color(base,accent,1.0 if selected and current else .60 if selected else .30)
+            for group in (QPalette.ColorGroup.Active,QPalette.ColorGroup.Inactive,QPalette.ColorGroup.Disabled):
+                pal.setColor(group,QPalette.ColorRole.Highlight,color)
+                pal.setColor(group,QPalette.ColorRole.HighlightedText,contrast_text(color))
+            cell.palette=pal;cell.state |= QStyle.StateFlag.State_Selected
+            cell.state &= ~QStyle.StateFlag.State_HasFocus
+        return cell
+    def paint(self,painter,option,index):
+        cell=self.cell_option(option,index)
+        style=option.widget.style() if option.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem,cell,painter,option.widget)
     def sizeHint(self,option,index):
         hint=super().sizeHint(option,index)
         if isinstance(self.parent(),QTreeWidget):
@@ -204,11 +238,11 @@ class ProgressDelegate(NativeRowDelegate):
         if value is None:
             super().paint(painter,option,index);return
         # Paint the native cell background (including selection/hover) before its progress.
-        cell=QStyleOptionViewItem(option);self.initStyleOption(cell,index);cell.text=''
+        cell=self.cell_option(option,index);cell.text=''
         style=option.widget.style() if option.widget else QApplication.style()
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem,cell,painter,option.widget)
         bar=QStyleOptionProgressBar();bar.rect=option.rect.adjusted(4,3,-4,-3)
-        bar.palette=option.palette;bar.state=QStyle.StateFlag.State_Enabled;bar.minimum=0;bar.maximum=1000
+        bar.palette=option.palette;bar.state=QStyle.StateFlag.State_Enabled | QStyle.StateFlag.State_Horizontal;bar.minimum=0;bar.maximum=1000
         bar.progress=max(0,min(1000,int(value*10)));bar.text=f'{value:.1f} %';bar.textVisible=True
         bar.textAlignment=Qt.AlignmentFlag.AlignCenter
         style.drawControl(QStyle.ControlElement.CE_ProgressBar,bar,painter,option.widget)
@@ -216,7 +250,7 @@ class ProgressDelegate(NativeRowDelegate):
 
 def table(headers):
     w=QTableWidget(0,len(headers));w.setHorizontalHeaderLabels(headers);w.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    native_row_selection(w);w.setAlternatingRowColors(True);w.verticalHeader().hide();w.verticalHeader().setDefaultSectionSize(24)
+    native_row_selection(w);w.setItemDelegate(NativeRowDelegate(w));w.setAlternatingRowColors(True);w.verticalHeader().hide();w.verticalHeader().setDefaultSectionSize(24)
     h=w.horizontalHeader();h.setSectionResizeMode(QHeaderView.ResizeMode.Interactive);h.setSectionsMovable(True);h.setMinimumSectionSize(45);h.setStretchLastSection(False)
     widths=[240,110,110,100,170] if len(headers)==5 else [320,110,165,300]
     for i in range(len(headers)):w.setColumnWidth(i,widths[i])
@@ -228,7 +262,7 @@ def fill(w,rows):
     if getattr(w,'_rows',None)==rows:return
     w._rows=rows
     v=w.verticalScrollBar().value();h=w.horizontalScrollBar().value()
-    selected=w.currentItem() if w.selectionModel().hasSelection() else None;key=w.item(selected.row(),0).text() if selected and w.item(selected.row(),0) else None;column=selected.column() if selected else 0
+    active=w.selectionModel().hasSelection();selected=w.currentItem();key=w.item(selected.row(),0).text() if selected and w.item(selected.row(),0) else None;column=selected.column() if selected else 0
     w.setUpdatesEnabled(False)
     try:
         w.setRowCount(len(rows))
@@ -242,48 +276,105 @@ def fill(w,rows):
                     item.setData(Qt.ItemDataRole.UserRole,None);item.setText(str(value));item.setToolTip(str(value))
         if key is not None:
             match=next((i for i,row in enumerate(rows) if str(row[0])==key),None)
-            if match is not None:w.setCurrentCell(match,column,QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
+            if match is not None:w.setCurrentCell(match,column,(QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows) if active else QItemSelectionModel.SelectionFlag.NoUpdate)
             else:w.selectionModel().clear()
         else:w.clearSelection()
         w.verticalScrollBar().setValue(v);w.horizontalScrollBar().setValue(h)
     finally:w.setUpdatesEnabled(True)
 
 
+SORT_ROLE=Qt.ItemDataRole.UserRole+1
+
+class FolderItem(QTreeWidgetItem):
+    def __lt__(self,other):
+        tree=self.treeWidget()
+        col=tree.sortColumn() if tree is not None else 0
+        a=self.data(col,SORT_ROLE);b=other.data(col,SORT_ROLE)
+        if a==b:return str(self.data(0,Qt.ItemDataRole.UserRole) or '').casefold()<str(other.data(0,Qt.ItemDataRole.UserRole) or '').casefold()
+        return a<b if a is not None and b is not None else a is None and b is not None
+
+
 def folder_tree():
-    tree=QTreeWidget();tree.setColumnCount(6)
-    tree.setHeaderLabels(['Carpeta','Verificado','Total','Archivos','Solo NAS','Progreso'])
+    tree=QTreeWidget();tree.setColumnCount(7)
+    tree.setHeaderLabels(['Carpeta','Verificado','Total','Archivos','Solo NAS','Progreso','Prioridad'])
     tree.setAlternatingRowColors(True);tree.setUniformRowHeights(False)
     native_row_selection(tree);tree.setItemDelegate(NativeRowDelegate(tree))
     tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
     tree.header().setSectionsMovable(True);tree.header().setMinimumSectionSize(45)
-    for i,w in enumerate((255,110,110,90,80,150)):tree.setColumnWidth(i,w)
+    tree.header().setStretchLastSection(False)
+    for i,w in enumerate((255,110,110,90,80,150,90)):tree.setColumnWidth(i,w)
     tree.setItemDelegateForColumn(5,ProgressDelegate(tree))
+    tree.header().setSortIndicator(0,Qt.SortOrder.AscendingOrder);tree.setSortingEnabled(True)
     return tree
 
 
-def fill_tree(tree,groups,profile,expanded):
-    key=(profile,groups)
+def fill_tree(tree,groups,profile,expanded,priorities=None,on_priority=None,source_paths=None):
+    priorities=priorities or {};groups=sorted(groups,key=lambda g:(g['path'].count('/'),g['path'].casefold()))
+    paths={g['path'] for g in groups};source_paths=paths if source_paths is None else set(source_paths)
+    counts=folder_counts(source_paths)
+    key=(profile,groups,dict(priorities),source_paths,bool(on_priority))
     if getattr(tree,'_rows',None)==key:return
+    # Do not destroy/rebuild an open priority popup while snapshots arrive.
+    old_items=getattr(tree,'_folder_items',{})
+    if any((combo:=tree.itemWidget(item,6)) is not None and combo.view().isVisible() for item in old_items.values() if isValid(item)):return
     tree._rows=key
-    v=tree.verticalScrollBar().value(); h=tree.horizontalScrollBar().value()
+    # A bound MainWindow method would keep its owner alive through the child
+    # tree. Break that Python/Qt ownership cycle before interpreter shutdown.
+    # Plain functions (including standalone callbacks) retain their usual lifetime.
+    tree._priority_callback=(weakref.WeakMethod(on_priority)
+                             if getattr(on_priority,'__self__',None) is not None
+                             and hasattr(on_priority,'__func__') else on_priority)
+    v=tree.verticalScrollBar().value();h=tree.horizontalScrollBar().value()
     same_profile=getattr(tree,'_profile',None)==profile
-    selected=tree.currentItem() if tree.selectionModel().hasSelection() else None;selection=selected.data(0,Qt.ItemDataRole.UserRole) if same_profile and selected else None;column=max(0,tree.currentColumn())
+    active=tree.selectionModel().hasSelection();selected=tree.currentItem()
+    selection=selected.data(0,Qt.ItemDataRole.UserRole) if same_profile and selected else None;column=max(0,tree.currentColumn())
+    rebuild=not same_profile or set(old_items)!=paths or any(not isValid(x) for x in old_items.values())
     tree._profile=profile;tree.setUpdatesEnabled(False);tree.blockSignals(True)
+    sorting=tree.isSortingEnabled();tree.setSortingEnabled(False)
     try:
-        tree.clear();items={}
+        if rebuild:tree.clear();old_items={}
+        items=old_items
         for g in groups:
-            path=g['path'];parent=path.rsplit('/',1)[0] if '/' in path else None
+            path=g['path'];parent=path.rpartition('/')[0]
             pct=100*g['verified']/g['bytes'] if g['bytes'] else None
-            text=[path.rsplit('/',1)[-1],size(g['verified']),size(g['bytes']),f"{g['done']}/{g['files']}",str(g['nas_only']),f'{pct:.1f} %' if pct is not None else '—']
-            item=QTreeWidgetItem(items[parent] if parent in items else tree,text)
-            item.setData(0,Qt.ItemDataRole.UserRole,path);item.setToolTip(0,path)
-            item.setData(5,Qt.ItemDataRole.UserRole,pct);items[path]=item
-        for path,item in items.items():
-            item.setExpanded(path in expanded if expanded is not None else '/' not in path)
-        if selection in items:tree.setCurrentItem(items[selection],column,QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
-        else:tree.clearSelection()
+            n=counts.get(path.casefold(),0);rank=effective_priority(path,priorities,counts) if n else 0
+            item=items.get(path)
+            if item is None:
+                item=FolderItem(items[parent] if parent in items else tree);items[path]=item
+                item.setData(0,Qt.ItemDataRole.UserRole,path);item.setToolTip(0,path)
+            texts=[path.rsplit('/',1)[-1],size(g['verified']),size(g['bytes']),f"{g['done']}/{g['files']}",str(g['nas_only']),f'{pct:.1f} %' if pct is not None else '—','']
+            values=[texts[0].casefold(),g['verified'],g['bytes'],g['done'],g['nas_only'],pct if pct is not None else -1,rank if n else -1]
+            for i,(label,value) in enumerate(zip(texts,values)):
+                item.setText(i,label);item.setData(i,SORT_ROLE,value)
+            item.setData(5,Qt.ItemDataRole.UserRole,pct)
+            combo=tree.itemWidget(item,6)
+            if combo is None:
+                combo=QComboBox();combo.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
+                combo.setFixedHeight(24 if not parent else 21 if '/' not in parent else 18)
+                tree.setItemWidget(item,6,combo)
+                ref=weakref.ref(tree)
+                def changed(value,path=path,profile=profile,ref=ref):
+                    owner=ref()
+                    callback=getattr(owner,'_priority_callback',None) if owner is not None and isValid(owner) else None
+                    if isinstance(callback,weakref.WeakMethod):callback=callback()
+                    if callback and value>=0:
+                        receiver=getattr(callback,'__self__',None)
+                        if not isinstance(receiver,QObject) or isValid(receiver):callback(profile,path,value)
+                combo.currentIndexChanged.connect(changed)
+            combo.blockSignals(True)
+            if combo.count()!=max(1,n) or (n==0 and combo.itemText(0)!='—') or (n and combo.itemText(0)!='0'):
+                combo.clear();combo.addItems([str(i) for i in range(n)] if n else ['—'])
+            combo.setCurrentIndex(rank);combo.setEnabled(bool(on_priority and n>1))
+            combo.setToolTip('0 = máxima prioridad · respecto a carpetas hermanas' if n>1 else 'Sin carpetas hermanas' if n==1 else 'Sin prioridad de carpeta de origen')
+            combo.blockSignals(False)
+            if rebuild:item.setExpanded(path in expanded if expanded is not None else '/' not in path)
+        tree._folder_items=items
+        if rebuild:
+            if selection in items:tree.setCurrentItem(items[selection],column,(QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows) if active else QItemSelectionModel.SelectionFlag.NoUpdate)
+            else:tree.selectionModel().clear()
         if same_profile:tree.verticalScrollBar().setValue(v);tree.horizontalScrollBar().setValue(h)
-    finally:tree.blockSignals(False);tree.setUpdatesEnabled(True)
+    finally:
+        tree.setSortingEnabled(sorting);tree.blockSignals(False);tree.setUpdatesEnabled(True)
 
 def blend_color(a,b,weight):
     """Blend RGB colours without transparency, so contrast is predictable."""
@@ -434,13 +525,17 @@ class MainWindow(QMainWindow):
         self.logview=QPlainTextEdit();self.logview.setReadOnly(True);self.tabs.addTab(self.logview,'Registro local');self.tabs.currentChanged.connect(self.refresh_tab)
         self.footer=plain_label();self.footer.setWordWrap(True);set_pixel_font(self.footer,11);body.addWidget(self.footer)
         self.layout_settings=QSettings(str(DATA/'layout.ini'),QSettings.Format.IniFormat)
-        self.layout_objects={'sidebar':self.main_split,'sections':self.sections,'transfer':self.transfer_split,'groups_tree':self.groups.header(),'files':self.files.horizontalHeader(),'history':self.history.horizontalHeader()}
+        self.layout_objects={'sidebar':self.main_split,'sections':self.sections,'transfer':self.transfer_split,'groups_tree_v2':self.groups.header(),'files':self.files.horizontalHeader(),'history':self.history.horizontalHeader()}
         for name,obj in self.layout_objects.items():
             saved=self.layout_settings.value(name)
             if saved is not None:obj.restoreState(saved)
         self.layout_timer=QTimer(self);self.layout_timer.setSingleShot(True);self.layout_timer.timeout.connect(self.save_layout)
         for sp in (self.main_split,self.sections,self.transfer_split):sp.splitterMoved.connect(self.schedule_layout)
-        for header in (self.groups.header(),self.files.horizontalHeader(),self.history.horizontalHeader()):header.sectionResized.connect(self.schedule_layout);header.sectionMoved.connect(self.schedule_layout)
+        for header in (self.groups.header(),self.files.horizontalHeader(),self.history.horizontalHeader()):header.sectionResized.connect(self.schedule_layout);header.sectionMoved.connect(self.schedule_layout);header.sortIndicatorChanged.connect(self.schedule_layout)
+        for widget,render in ((self.files,self.render_files),(self.history,self.render_history)):
+            header=widget.horizontalHeader();header.setSectionsClickable(True);header.setSortIndicatorShown(True)
+            if self.layout_settings.value('files' if widget is self.files else 'history') is None:header.setSortIndicator(0,Qt.SortOrder.AscendingOrder)
+            header.sortIndicatorChanged.connect(render)
         self.groups.itemExpanded.connect(self.save_tree_expansion);self.groups.itemCollapsed.connect(self.save_tree_expansion)
         geom=self.layout_settings.value('geometry')
         if geom is not None:self.restoreGeometry(geom)
@@ -450,6 +545,7 @@ class MainWindow(QMainWindow):
         b=QPushButton('Buscar actualizaciones');b.clicked.connect(self.manual_check);sidebar.addWidget(b)
         options=QPushButton('Opciones de actualización…');options.clicked.connect(self.update_settings);sidebar.addWidget(options)
         self.update_note=QLabel('v'+__version__);self.update_note.setWordWrap(True);sidebar.addWidget(self.update_note)
+        self.sidebar_update_bar=QProgressBar();self.sidebar_update_bar.setRange(0,100);self.sidebar_update_bar.hide();sidebar.addWidget(self.sidebar_update_bar)
         self.update_busy=False;self.pending_update=None;self.update_draining=False;self.update_manual=False;self.update_backoff=0.;self.update_dialog=None;self.update_status=None;self.update_helper=None;self.update_handoff_deadline=0.;self.bridge.release.connect(self.update_result);self.bridge.update_progress.connect(self.show_update_progress)
         self.update_timer=QTimer(self);self.update_timer.timeout.connect(self.check_update);self.update_timer.start(updater.POLL_MS);QTimer.singleShot(3000,self.check_update)
         self.drain_timer=QTimer(self);self.drain_timer.timeout.connect(self.drain_update)
@@ -559,7 +655,29 @@ class MainWindow(QMainWindow):
             if raw is not None:
                 try:expanded=set(json.loads(raw))
                 except (ValueError,TypeError):pass
-        fill_tree(self.groups,folder_rows(d),profile,expanded)
+        p=self.selected();groups=folder_rows(d)
+        source_paths={g['path'] for g in d.get('groups',[]) if g.get('path')}
+        fill_tree(self.groups,groups,profile,expanded,p.folder_priorities if p else {},self.change_priority if p and not self.update_draining else None,source_paths)
+    def change_priority(self,profile,path,value):
+        p=self.selected()
+        if not p or p.id!=profile or self.update_draining:return
+        counts=folder_counts(g['path'] for g in self.snapshots.get(profile,{}).get('groups',[]) if g.get('path'))
+        n=counts.get(path.casefold(),0)
+        if n<2 or not 0<=value<n:
+            self.groups._rows=None;return
+        priorities=dict(p.folder_priorities)
+        if value:priorities[path.casefold()]=value
+        else:priorities.pop(path.casefold(),None)
+        new=replace(p,folder_priorities=priorities).validate();profiles=[new if x.id==p.id else x for x in self.profiles]
+        try:save_settings(profiles)
+        except OSError as ex:
+            self.groups._rows=None;QMessageBox.warning(self,APP,str(ex));return
+        self.profiles=profiles
+        w=self.workers.get(p.id)
+        if w:w.engine.profile=new;w.engine.wake_discovery.set()
+        item=self.groups._folder_items.get(path)
+        if item is not None:item.setData(6,SORT_ROLE,value)
+        self.groups._rows=None
     def refresh_theme(self):apply_theme(QApplication.instance(),self.theme.currentText())
     def change_theme(self,theme):
         atomic_json(DATA/'theme.json',{'theme':theme});apply_theme(QApplication.instance(),theme)
@@ -598,7 +716,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=run,daemon=True).start()
     def tray_activated(self,reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger,QSystemTrayIcon.ActivationReason.DoubleClick):
-            if self.update_status:
+            if self.update_status and (not self.isVisible() or self.isMinimized()):
                 self.open_update_progress()
             else:self.show_window()
     def open_update_progress(self):
@@ -615,12 +733,12 @@ class MainWindow(QMainWindow):
     def show_update_progress(self,phase,done,total):
         if self.closing:return
         pct=updater.progress_percent(phase,done,total)
-        first=self.update_status is None
         self.update_status=(phase,pct);self.update_note.setText(f'{phase} · {pct}%')
-        if first and self.isVisible() and not self.isMinimized():self.open_update_progress()
+        self.sidebar_update_bar.setValue(pct);self.sidebar_update_bar.show()
         self.refresh_update_progress();self.render_tray()
     def close_update_progress(self):
         self.update_status=None
+        self.sidebar_update_bar.hide()
         if self.update_dialog is not None:
             self.update_dialog.close();self.update_dialog.deleteLater();self.update_dialog=None
         self.render_tray()
@@ -674,7 +792,11 @@ class MainWindow(QMainWindow):
         self.list.blockSignals(False);self.select(self.list.currentItem(),None)
     def selected(self):return next((p for p in self.profiles if p.id==self.current_id),None)
     def select(self,item,_=None):
-        self.current_id=item.data(Qt.ItemDataRole.UserRole) if item else None;self.last_table=0;self.speed_graph.reset();self.render(force=True)
+        pid=item.data(Qt.ItemDataRole.UserRole) if item else None
+        if pid!=self.current_id:
+            for table_widget in (self.files,self.history):
+                table_widget.selectionModel().clear();table_widget._rows=None
+        self.current_id=pid;self.last_table=0;self.speed_graph.reset();self.render(force=True)
     def unique(self,p,ignore=None):
         for old in self.profiles:
             if old.id!=ignore and str(old.destination).casefold()==str(p.destination).casefold():raise ValueError('Ya existe un perfil local con ese destino.')
@@ -826,7 +948,7 @@ class MainWindow(QMainWindow):
         rows.extend({'rel':r['rel'],'size':(r.get('source') or [0])[0],'state':'Solo NAS','detail':'No presente en el último escaneo completo del origen · registro de verificación previo: '+str(r.get('target',''))} for r in self.nas_only_records(d))
         def match(r):
             s=r['state'];return q in r['rel'].casefold() and (f=='Todos' or f=='Pendientes' and s not in DONE and s!='Solo NAS' or f=='Verificados' and s in DONE or f=='Conflictos' and 'Conflicto' in s or f=='Solo NAS' and s=='Solo NAS' or f=='Errores' and s=='Error')
-        rr=[r for r in rows if match(r)];fill(self.files,[(r['rel'],size(r['size']),r['state'],r.get('detail','')) for r in rr[:1000]])
+        rr=[r for r in rows if match(r)];header=self.files.horizontalHeader();col=header.sortIndicatorSection();keys=(lambda r:r['rel'].casefold(),lambda r:r['size'],lambda r:r['state'].casefold(),lambda r:r.get('detail','').casefold());rr.sort(key=keys[col if 0<=col<len(keys) else 0],reverse=header.sortIndicatorOrder()==Qt.SortOrder.DescendingOrder);fill(self.files,[(r['rel'],size(r['size']),r['state'],r.get('detail','')) for r in rr[:1000]])
         for i,r in enumerate(rr[:1000]):
             item=self.files.item(i,2)
             if item is not None:
@@ -837,7 +959,7 @@ class MainWindow(QMainWindow):
         d=self.snapshots.get(self.current_id,{})
         rows=d.get('backups',[]);q=self.history_search.text().casefold()
         selected=[r for r in rows if q in r.get('rel','').casefold()]
-        selected.sort(key=lambda r:r.get('rel','').casefold())
+        header=self.history.horizontalHeader();col=header.sortIndicatorSection();keys=(lambda r:r.get('rel','').casefold(),lambda r:(r.get('source') or [0])[0],lambda r:r.get('verified_at') or 0,lambda r:r.get('computer','').casefold(),lambda r:r.get('target','').casefold());selected.sort(key=keys[col if 0<=col<len(keys) else 0],reverse=header.sortIndicatorOrder()==Qt.SortOrder.DescendingOrder)
         fill(self.history,[(r.get('rel',''),size((r.get('source') or [0])[0]),dt(r.get('verified_at')),r.get('computer','—'),r.get('target','')+'  |  '+r.get('sha256','')) for r in selected[:1000]])
         self.history_note.setText(f'{len(self.nas_only_records(d))} registros solo NAS (último escaneo completo) · {min(1000,len(selected))} de {len(selected)} coincidencias · {len(rows)} rutas con registro de verificación. Incluye las que ya no están en el origen. Los registros reflejan la última verificación, no una auditoría instantánea.')
     def render_errors(self):

@@ -145,7 +145,8 @@ def test_update_throttles_at_github_rate_limit(monkeypatch):
 def test_helper_keeps_tray_and_window_restore_independent():
     script=updater.APPLY
     assert 'Windows.Forms.NotifyIcon' in script and 'add_MouseClick' in script
-    assert 'if ($ShowProgress -or $ShowWindow) { $form.Show() }' in script
+    assert 'if ($form -and ($ShowProgress -or $ShowWindow)) { $form.Show() }' in script
+    assert script.index('$parentClosed=$true') < script.index('if ($form -and ($ShowProgress -or $ShowWindow))')
     assert "if (-not $ShowWindow) { $launchArgs+='--tray' }" in script
     assert script.index('handoff.ready') < script.index('Move-Item -LiteralPath $dest -Destination $previous')
     assert "Start-App -Updated" in script

@@ -703,3 +703,22 @@ def test_telemetry_attribute_fallback_refuses_reparse_and_unknown(tmp_path,monke
     def unavailable(_):raise OSError('Attributes unavailable')
     monkeypatch.setattr(io,'telemetry_attributes',unavailable)
     with pytest.raises(OSError,match='Atributos de ruta'):eng.read_telemetry(path)
+
+
+def test_priority_changes_reorder_ready_queue_without_interruption(project):
+    src,_,p=project
+    for name in ('A/a.mov','B/a.mov','C/a.mov'):
+        put(src,name,b'example:'+name.encode())
+    e=new(p);order=[];original=e.process
+    def process(entry):
+        order.append(entry.rel)
+        original(entry)
+        if entry.rel=='A/a.mov':
+            # The engine fixture uses a real local temporary destination, not a UNC share.
+            # Profile validation is tested separately; update only advisory scheduling here.
+            e.profile=replace(e.profile,folder_priorities={'b':2,'c':0})
+    e.process=process;ready(e)
+    assert order==['A/a.mov','C/a.mov','B/a.mov']
+    for name in order:
+        assert (p.destination/name).read_bytes()==(src/name).read_bytes()
+        assert e.store.get(name)['sha256']==hashlib.sha256((src/name).read_bytes()).hexdigest()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.8 — Hierarchical folder priorities and desktop polish
+
+- Add local per-profile folder priorities (0 through sibling count minus one, default 0). Equal ranks use alphabetic folder order; files directly in a parent precede its child folders. Apply changes between ready files, without interrupting or bypassing verification.
+- Add priority dropdowns and independent numeric/text sorting of sibling folders; file and NAS inventory columns also sort by their underlying values. Retain expansion and current cell through refresh.
+- Render softer active rows, stronger current cells and a faint current-cell marker after deselection. Draw progress bars horizontally using the native Fusion style.
+- Embed automatic download/preparation progress in the sidebar; only show the automatic helper window after the old application exits. Keep the existing tray-click progress and rollback handoff.
+- No changes to the lock, checkpoints, manifest format or non-overwriting publication.
+
 ## 1.4.7 — Legacy SMB telemetry and native table selection
 
 - Recover read-only heartbeat and inventory on legacy Windows SMB paths when handle-based `lstat()` fails with invalid-handle or unsupported-operation errors. Consult Win32 file attributes as an alternative, reject reparse points, and retry transient read failures. Keep all writer, manifest, checkpoint and exclusive-lock safeguards unchanged.

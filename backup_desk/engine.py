@@ -9,6 +9,7 @@ from typing import Callable
 from . import platform_io as io
 from .checkpoints import Journal, write_all, flush
 from .metrics import TransferMetrics, estimate_info
+from .priorities import queue_order
 from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
 
 BLOCK = 4*1024*1024
@@ -725,14 +726,16 @@ class Engine:
                 if retry and retry[0]==e.sig and now<retry[2]: continue
                 e.state='Pendiente'; e.detail=''
     def drain_queue(self):
-        queue=deque(e for e in self.entries if e.state=='Pendiente')
+        queue=deque(); configured=None
         next_refresh=0.; idle_since=None
         while not self.finish_file.is_set():
             self.check()
             now=time.monotonic()
-            if now>=next_refresh or not queue:
+            priorities=self.profile.folder_priorities
+            if now>=next_refresh or not queue or configured!=priorities:
                 self.merge_discovery(); self.promote_stable()
-                queue=deque(e for e in self.entries if e.state=='Pendiente')
+                queue=deque(queue_order(self.entries,self.directories,priorities))
+                configured=priorities
                 next_refresh=now+2
             if not queue:
                 # While running, allow a bounded local stability wait instead of

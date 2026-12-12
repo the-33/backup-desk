@@ -1,6 +1,6 @@
 from __future__ import annotations
 import json, os, uuid, sys, time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path, PurePosixPath
 from . import platform_io as io
 
@@ -80,6 +80,8 @@ class Profile:
     hardware_id: str = '' # optional stable device serial fingerprint
     transfer_block_mib: int = 0 # automatic (4 MiB), or an explicit local I/O size
 
+    folder_priorities: dict[str, int] = field(default_factory=dict) # local advisory scheduling
+
     @property
     def destination(self) -> Path:
         return Path(self.destination_base)/(self.folder_name+'_BACKUP')
@@ -102,6 +104,10 @@ class Profile:
 
     def validate(self):
         safe_relative(self.source_rel)
+        if not isinstance(self.folder_priorities,dict): raise ValueError('Prioridades no válidas')
+        for path,rank in self.folder_priorities.items():
+            if not isinstance(path,str) or not path or path != path.casefold() or safe_relative(path).as_posix()!=path or path=='.' or type(rank) is not int or rank<0:
+                raise ValueError('Prioridad de carpeta no válida')
         if type(self.transfer_block_mib) is not int or self.transfer_block_mib not in (0,1,4,8,16): raise ValueError('Tamaño de bloque no válido')
         if self.hardware_id and (len(self.hardware_id)!=64 or any(c not in '0123456789abcdef' for c in self.hardware_id)): raise ValueError('Identificador físico inválido')
         if not self.volume_id or not self.name or not self.id: raise ValueError('Perfil incompleto')
@@ -146,6 +152,7 @@ class Profile:
     def to_dict(self):
         d=asdict(self)
         if not self.transfer_block_mib: d.pop('transfer_block_mib')
+        if not self.folder_priorities: d.pop('folder_priorities')
         return d
 
     @classmethod

@@ -171,7 +171,7 @@ try {
     $tray.Icon=$trayIcon; $tray.Text='Actualizando Backup Desk - 92%'; $tray.Visible=$true
     $tray.add_MouseClick({ $form.Show(); $form.Activate() })
     $form.add_FormClosing({ param($sender,$eventArgs) if (-not $script:finishing) { $eventArgs.Cancel=$true; $form.Hide() } })
-    if ($ShowProgress -or $ShowWindow) { $form.Show() }
+    # Keep the helper hidden during handoff; automatic display starts after the old app exits.
     [Windows.Forms.Application]::DoEvents()
 } catch { if ($tray) { $tray.Dispose(); $tray=$null }; if ($form) { $form.Dispose(); $form=$null }; Add-Content -LiteralPath $log -Value "No se pudo crear interfaz de actualizacion: $_" -ErrorAction SilentlyContinue }
 function Stage($s,$pct=92) {
@@ -198,6 +198,7 @@ try {
     while ((Get-Process -Name BackupDesk -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Stage 'Esperando al lanzador de Windows…'; Start-Sleep -Milliseconds 100 }
     if (Get-Process -Name BackupDesk,RodajeBackup,BackupDesk-core -ErrorAction SilentlyContinue) { throw 'Otra instancia sigue abierta' }
     $parentClosed=$true
+    if ($form -and ($ShowProgress -or $ShowWindow)) { $form.Show() }
     Stage 'Instalando la actualización…' 95
     Move-Item -LiteralPath $dest -Destination $previous
     try {
