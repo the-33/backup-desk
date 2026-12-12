@@ -89,15 +89,17 @@ def rate_text(d, kind):
 
 
 def total_eta_text(d):
-    from .metrics import estimate
+    from .metrics import estimate_info
     import math
+    def suffix(missing):
+        return ' · parcial (sin '+('verificación' if missing==['read'] else 'copia' if missing==['write'] else 'mediciones')+')' if missing else ''
     live=not d.get('stale') and not d.get('inventory_reconciling') and not d.get('inventory_lagging') and (d.get('phase') not in ('Pausado','Esperando disco','Esperando NAS','Esperando / error','Error','Deteniendo'))
     if live:
-        current=estimate(d)
-        if current is not None: return duration(current)
+        current, missing=estimate_info(d)
+        if current is not None: return duration(current)+suffix(missing)
     old=d.get('estimated_seconds')
     if isinstance(old,(int,float)) and math.isfinite(old) and old>=0:
-        return duration(old)+' · última'
+        return duration(old)+' · última'+suffix(d.get('estimated_missing',[]))
     return '—'
 
 

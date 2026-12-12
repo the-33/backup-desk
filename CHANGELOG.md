@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.6 — Remote telemetry, ETA and desktop polish
+
+- Restore per-cell selection and native progress-cell painting; retain selected columns through refreshes, use taller first and second folder levels, and soften inactive selection using the Windows accent.
+- Read shared telemetry using a compatibility fallback, track advancing remote timestamps even when clocks differ, publish only committed inventory timestamps and report publication failures. Test mixed-version writer/observer transitions and independent remote rates.
+- Compute partial ETA from known phase moving averages before the first verification sample; show missing phases explicitly and include them once measured. Use moving averages for current-file ETA.
+- Give the launcher and frozen core matching Backup Desk product metadata and version resources, preserving the executable names and legacy upgrade entry point.
+- Preserve the 1.4.5 updater and release-source automation; no changes to backup manifests, checkpoints or write authorization.
+
 ## 1.4.5 — Monitoring, statistics, folder tree and update experience
 
 - Poll stable releases every three minutes with rate-limit backoff; fix the feed for official builds and separate checking from advanced settings. Show download and staged installation progress in a non-modal window only when visible or requested from the tray. Maintain an independent tray icon during replacement, preserve launch mode and log/recover failed swaps.

@@ -26,6 +26,14 @@ jobs:
           Write-Host "Using Python: $python"
           $env:BACKUP_DESK_TEST_HTTPS = '1'
           ./build.ps1 -ReleaseRepository $env:GITHUB_REPOSITORY -PythonExecutable $python
+      - name: Verify executable product metadata
+        shell: pwsh
+        run: |
+          $version = (Get-Content 'dist/BackupDesk/VERSION' -Raw).Trim()
+          foreach ($name in @('BackupDesk.exe','BackupDesk-core.exe')) {
+            $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path "dist/BackupDesk/$name").Path)
+            if ($info.FileDescription -ne 'Backup Desk' -or $info.ProductName -ne 'Backup Desk' -or $info.FileVersion -ne "$version.0") { throw "Incorrect executable metadata: $name" }
+          }
       - name: Check runtime prerequisite rejection
         shell: pwsh
         run: |

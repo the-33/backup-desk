@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 from . import platform_io as io
 from .checkpoints import Journal, write_all, flush
-from .metrics import TransferMetrics, estimate
+from .metrics import TransferMetrics, estimate_info
 from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
 
 BLOCK = 4*1024*1024
@@ -60,9 +60,16 @@ def read_telemetry(path):
     if not io.WINDOWS: return read_json(path)
     import json
     try:
-        with io.win_open(path,0x80000000,7,3,0x00200000,'rb') as f:
-            return json.loads(f.read().decode('utf-8'))
-    except FileNotFoundError: return None
+        with io.win_open(path,0x80000000,7,3,0x00200000 | 0x80,'rb') as f:
+            # Explicit reads avoid relying on a cached SMB file length.
+            return json.loads(b''.join(iter(lambda:f.read(256*1024), b'')).decode('utf-8'))
+    except (OSError, ValueError) as native_error:
+        # Older SMB servers may reject this open mode even for a normal file.
+        # Keep the working 1.4.4 reader as a short-lived, read-only fallback.
+        io.check_components(path)
+        try: return read_json(path)
+        except (OSError, ValueError) as fallback_error:
+            raise OSError(f'Lectura de estado: {native_error}; alternativa: {fallback_error}') from fallback_error
 
 
 def key(rel): return hashlib.sha256(rel.casefold().encode('utf-8')).hexdigest()
@@ -172,7 +179,7 @@ class Engine:
         self.message=''; self.phase='Esperando'; self.last_scan=0.; self._last_source=None
         self.session=uuid.uuid4().hex; self.client_id=client_id; self.last_remote={}; self.discovery=None; self.finish_file=threading.Event(); self.required_hardware=''
         self._speed_samples=[]; self._speed_key=None; self.last_full=0.
-        self.metrics=TransferMetrics(initial_metrics); self._remote_seen=None; self.directories=set(); self.last_estimate=None
+        self.metrics=TransferMetrics(initial_metrics); self.directories=set(); self.last_estimate=None; self.last_estimate_missing=[]; self._published_inventory_time=0.; self._inventory_publish_error=""; self._remote_observations={}
         self.scan_count=0; self.scan_started=0.; self.scan_duration=0.; self._activity={}; self._running=False; self._merged_at=0.; self.local_probe=None; self.wake_discovery=threading.Event(); self._scan_previous=None; self._observer_error=None
         self.block=profile.transfer_block_mib*1024*1024 if profile.transfer_block_mib else BLOCK
     def check(self):
@@ -207,14 +214,14 @@ class Engine:
             result['source_inventory_complete']=bool(self._scan_previous.get('source_inventory_complete'))
             result['inventory_reconciling']=True
         if not result.get('inventory_reconciling'):
-            value=estimate(result)
-            if value is not None: self.last_estimate=value
-        result['estimated_seconds']=self.last_estimate
+            value, missing=estimate_info(result)
+            if value is not None: self.last_estimate=value; self.last_estimate_missing=missing
+        result['estimated_seconds']=self.last_estimate; result['estimated_missing']=list(self.last_estimate_missing)
         return result
     def update(self,force=False,shared=True,publish=False):
         now=time.monotonic()
         self._activity={'schema':1,'session':self.session,'client_id':self.client_id,'host':socket.gethostname(),
-                        'phase':self.phase,'message':self.message,'current':dict(self.current),'scan_count':self.scan_count,'rates':self.metrics.rates.copy(),'estimated_seconds':self.last_estimate}
+                        'phase':self.phase,'message':self.message,'current':dict(self.current),'scan_count':self.scan_count,'rates':self.metrics.rates.copy(),'estimated_seconds':self.last_estimate,'estimated_missing':list(self.last_estimate_missing)}
         if not force and not publish and now-self.last_emit<0.25: return
         self.last_emit=now
         if publish or not self.last_snapshot or now-self.last_full>=1 or (shared and self.lease and now-self.last_shared>=STATUS_INTERVAL):
@@ -222,9 +229,10 @@ class Engine:
         else:
             d={**self.last_snapshot,'phase':self.phase,'message':self.message,'time':time.time(),'current':dict(self.current),'scan_count':self.scan_count,'rates':self.metrics.rates.copy(),'scan_elapsed':now-self.scan_started if self.scan_started else 0}
         if not d.get('inventory_reconciling'):
-            value=estimate(d)
-            if value is not None: self.last_estimate=value
-        d['estimated_seconds']=self.last_estimate
+            value, missing=estimate_info(d)
+            if value is not None: self.last_estimate=value; self.last_estimate_missing=missing
+        d['estimated_seconds']=self.last_estimate; d['estimated_missing']=list(self.last_estimate_missing)
+        self._activity={**self._activity,'estimated_seconds':self.last_estimate,'estimated_missing':list(self.last_estimate_missing)}
         self.last_snapshot=d; self.last_remote={}; self.emit(d)
         if shared and self.lease and (publish or now-self.last_shared>=STATUS_INTERVAL or not self.last_shared):
             self.lease.check()
@@ -232,8 +240,10 @@ class Engine:
                 atomic_json(self.store.snapshot,d)
             except OSError as ex:
                 # Telemetry is best effort; per-file verified manifests are not.
+                self._inventory_publish_error=str(ex)
                 LOG.warning('No se pudo publicar estado NAS: %s',ex)
-            else: self.last_shared=now
+            else:
+                self.last_shared=now; self._published_inventory_time=d.get('inventory_time',0); self._inventory_publish_error=''
     @contextmanager
     def heartbeat(self):
         # Single owner, separate small telemetry file; never touches lock handle,
@@ -245,14 +255,29 @@ class Engine:
             while not done.is_set():
                 try:
                     io.check_components(path)
-                    snapshot=self.last_snapshot
                     atomic_json(path,{**self._activity,'time':time.time(),
-                        'inventory_time':snapshot.get('inventory_time',0)})
+                        'inventory_time':self._published_inventory_time,'inventory_publish_error':self._inventory_publish_error})
                 except OSError as ex: LOG.warning('Heartbeat NAS: %s',ex)
                 done.wait(HEARTBEAT_INTERVAL)
         worker=threading.Thread(target=run,daemon=True); worker.start()
         try: yield
         finally: done.set(); worker.join()
+    def _recent_telemetry(self,kind,value):
+        """Accept changing timestamps even when the two Windows clocks differ.
+
+        A first out-of-window observation alone is not evidence of activity.
+        The SMB lock remains a separate requirement for confirmed activity.
+        """
+        stamp=float(value.get('time',0)); now=time.monotonic()
+        identity=(value.get('session'),value.get('client_id'),value.get('host'),stamp)
+        previous=self._remote_observations.get(kind)
+        if previous is None:
+            self._remote_observations[kind]=(identity,now,False)
+        elif previous[0]!=identity and (previous[0][:3]!=identity[:3] or stamp>previous[0][3]):
+            self._remote_observations[kind]=(identity,now,True)
+        seen=self._remote_observations[kind]
+        return -5<=time.time()-stamp<=STATUS_TTL or seen[0]==identity and seen[2] and now-seen[1]<=STATUS_TTL
+
     def idle(self,phase,message,remote=True,lock_busy=False):
         self.phase=phase; self.message=message; self.current={}
         d=(self.last_remote or self.last_snapshot or self.snapshot()).copy()
@@ -271,6 +296,7 @@ class Engine:
                             if isinstance(value,dict) and value.get('schema')==1:
                                 if name=='inventory': r=value
                                 else: a=value
+                            elif value is not None: errors.append(f'{name}: esquema de estado no válido')
                         except (OSError,ValueError,TypeError) as ex: errors.append(f'{name}: {ex}')
                     if r is not None:
                         d=r.copy(); fresh_inventory=True; self.last_remote=r.copy()
@@ -280,24 +306,22 @@ class Engine:
                     # The heartbeat is independent of the inventory. During a new
                     # writer session, inventory may still be from the previous PC.
                     # Do not combine counts from one snapshot with rows from another.
-                    t=time.time()
+                    heartbeat_used=False
                     if a is not None:
-                        aid=(a.get('session'),a.get('client_id'),a.get('host'),a.get('time'))
-                        changed=self._remote_seen is not None and aid!=self._remote_seen[0]
-                        if self._remote_seen is None or changed: self._remote_seen=(aid,time.monotonic(),changed)
-                        heartbeat_recent=(-5<=t-float(a.get('time',0))<=STATUS_TTL or
-                            self._remote_seen[2] and time.monotonic()-self._remote_seen[1]<=STATUS_TTL)
+                        heartbeat_recent=self._recent_telemetry('heartbeat',a)
                         # An older heartbeat must not override a terminal status
                         # written by its same session, or a more recent inventory.
                         same_session=r is not None and all(a.get(k)==r.get(k) for k in ('session','host','client_id'))
                         newer=r is None or float(a.get('time',0))>=float(r.get('time',0))
-                        if heartbeat_recent and (newer or self._remote_seen[2] and not same_session):
-                            d.update({k:a[k] for k in ('phase','message','current','time','scan_count','rates','host','client_id','session','estimated_seconds') if k in a})
+                        if heartbeat_recent and (newer or self._remote_observations['heartbeat'][2] and not same_session):
+                            heartbeat_used=True
+                            d.update({k:a[k] for k in ('phase','message','current','time','scan_count','rates','host','client_id','session','estimated_seconds','estimated_missing') if k in a})
                             d['heartbeat_time']=a.get('time',0)
-                            d['inventory_lagging']=bool(not fresh_inventory or not same_session or a.get('inventory_time',0)>d['inventory_time'])
+                            d['inventory_lagging']=bool(not fresh_inventory or not same_session or a.get('inventory_time',0)>d['inventory_time'] or a.get('inventory_publish_error') or float(a.get('time',0))-float(r.get('time',0) if r else 0)>STATUS_TTL)
+                            if a.get('inventory_publish_error'): errors.append('Publicación remota: '+str(a['inventory_publish_error']))
                             recent=d.get('phase') in LIVE_PHASES
-                    if not recent:
-                        recent=(-5<=t-float(d.get('time',0))<=STATUS_TTL and d.get('phase') in LIVE_PHASES)
+                    if not heartbeat_used:
+                        recent=self._recent_telemetry('inventory',r) and r.get('phase') in LIVE_PHASES if r is not None else False
                     remote_id=d.get('client_id')
                     same_host=(remote_id==self.client_id if remote_id and self.client_id else str(d.get('host','')).casefold()==socket.gethostname().casefold())
                     reported=recent and not same_host and bool(d.get('host'))
@@ -323,7 +347,7 @@ class Engine:
             if reported:
                 if not lock_busy: d['phase']='Actividad remota sin confirmar: '+str(announced_phase or 'Activo')
                 d['message']+=f" · {d.get('host')}: actividad anunciada, bloqueo no confirmado."
-        if remote and online and not fresh_inventory: d['message']+=' · Inventario NAS no actualizado.'
+        if remote and online and not fresh_inventory: d['message']+=' · No se pudo leer el inventario NAS.'
         elif d.get('inventory_lagging'): d['message']+=' · Inventario pendiente de sincronizar.'
         if errors: d['message']+=' · '+errors[0]
         self.emit(d)
@@ -620,6 +644,7 @@ class Engine:
                     except (OSError,ValueError,TypeError) as ex:
                         LOG.warning('No se pudo leer inventario anterior: %s',ex); previous=None
                     self._scan_previous=previous if isinstance(previous,dict) and previous.get('schema')==1 else None
+                    self._published_inventory_time=(self._scan_previous or {}).get('inventory_time',(self._scan_previous or {}).get('time',0))
                     self.phase='Escaneando'; self.message='Cargando manifiestos de la NAS'; self.current={}; self.scan_count=0; self.scan_started=time.monotonic()
                     self.update(force=True,publish=True)
                     # A different (even older) client may have written while the

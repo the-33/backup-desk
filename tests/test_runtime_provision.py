@@ -70,7 +70,7 @@ def test_launcher_compiler_uses_resolved_windows_source_path():
     assert '(Resolve-Path -LiteralPath $launcherSource).ProviderPath' in build
     assert build.index('Missing runtime launcher source:') < build.index('-m PyInstaller')
     invocation = next(line for line in build.splitlines() if '& $csc /nologo' in line)
-    assert invocation.endswith('"/out:$built" $launcherSource }')
+    assert invocation.endswith('"/out:$built" $launcherSource $assemblyResource }')
     assert 'Runtime launcher executable was not generated' in build
 
 

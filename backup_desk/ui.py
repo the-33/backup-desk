@@ -5,14 +5,14 @@ from html import escape
 from dataclasses import replace
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
-from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile, QFileInfo, QSettings, QRect, QSize
+from PySide6.QtCore import Qt, QObject, Signal, QTimer, QLockFile, QFileInfo, QSettings, QRect, QSize, QItemSelectionModel
 from PySide6.QtGui import QIcon, QCloseEvent, QAction, QPixmap, QPainter, QColor, QPen, QPalette, QImage
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QListWidget,QListWidgetItem,QDialog,QDialogButtonBox,QFormLayout,QLineEdit,QComboBox,QSpinBox,QFileDialog,QMessageBox,QProgressBar,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QSystemTrayIcon,QMenu,QCheckBox,QPlainTextEdit,QAbstractItemView,QGroupBox,QInputDialog,QStyle,QSplitter,QScrollArea,QFileIconProvider,QStyledItemDelegate,QStyleOptionProgressBar,QSizePolicy,QStyleOptionViewItem,QWidgetAction,QFrame,QTreeWidget,QTreeWidgetItem)
 from .config import APP, DATA, LEGACY_DATA, Profile, load_settings, save_settings, set_autostart, autostart_enabled, atomic_json, read_json, local_client_id
 from . import platform_io as io
 from .engine import Engine, DONE
 from .presentation import size, duration, nas_status, profile_status, tray_summary, tray_badge_pixels, rate_text, total_eta_text, folder_rows
-from .metrics import clean_metrics, inventory_only
+from .metrics import clean_metrics, inventory_only, current_eta
 from .notifications import CompletionNotifications, profile_key
 from . import __version__, updater
 from .migration import migrate_local
@@ -130,7 +130,7 @@ class Worker:
             if d.get('shared') or d.get('stale') or d.get('nas_online') is not True: return
             rates=clean_metrics(d.get('rates'))
             if not rates: return
-            value={'rates':rates,'estimated_seconds':d.get('estimated_seconds')}
+            value={'rates':rates,'estimated_seconds':d.get('estimated_seconds'),'estimated_missing':d.get('estimated_missing',[])}
             now=time.monotonic()
             if value!=previous and (now-last_saved>=5 or d.get('phase') in ('Al día','Interrumpido','Pausado')):
                 last_saved=now
@@ -138,11 +138,39 @@ class Worker:
                 except OSError: logging.warning('No se pudieron guardar estadísticas locales',exc_info=True)
         self.engine=Engine(p,report,self.stop,self.paused,self.audit,client_id=client_id,initial_metrics=previous.get('rates'))
         eta=previous.get('estimated_seconds')
-        if type(eta) in (float,int) and 0<=eta<365*86400: self.engine.last_estimate=eta
+        if type(eta) in (float,int) and 0<=eta<365*86400:
+            self.engine.last_estimate=eta
+            missing=previous.get('estimated_missing')
+            self.engine.last_estimate_missing=[k for k in ('write','read') if isinstance(missing,list) and k in missing]
         self.thread=threading.Thread(target=self.engine.run,name=f'backup-{p.id[:8]}',daemon=True); self.thread.start()
 
 
-class ProgressDelegate(QStyledItemDelegate):
+class CellDelegate(QStyledItemDelegate):
+    """Keep the old Fusion table's accent selection, muted outside the view."""
+    def sizeHint(self,option,index):
+        hint=super().sizeHint(option,index)
+        if isinstance(self.parent(),QTreeWidget):
+            depth=0;parent=index.parent()
+            while parent.isValid():depth+=1;parent=parent.parent()
+            hint.setHeight(max(hint.height(),24 if depth<2 else 20))
+        return hint
+
+    def initStyleOption(self,option,index):
+        super().initStyleOption(option,index)
+        view=self.parent()
+        if option.state & QStyle.StateFlag.State_Selected:
+            # The cell stays selected when the view loses focus. Use a solid
+            # blend over the native row color, not a row-wide opaque accent.
+            if not (view.hasFocus() or view.viewport().hasFocus()) or not view.window().isActiveWindow():
+                pal=QPalette(option.palette);roles=QPalette.ColorRole
+                accent=pal.color(roles.Highlight);base=pal.color(roles.AlternateBase if index.row()%2 and view.alternatingRowColors() else roles.Base)
+                color=blend_color(base,accent,.30)
+                pal.setColor(roles.Highlight,color);pal.setColor(roles.HighlightedText,pal.color(roles.Text))
+                option.palette=pal
+            option.showDecorationSelected=True
+
+
+class ProgressDelegate(CellDelegate):
     def paint(self,painter,option,index):
         value=index.data(Qt.ItemDataRole.UserRole)
         if value is None:
@@ -160,7 +188,7 @@ class ProgressDelegate(QStyledItemDelegate):
 
 def table(headers):
     w=QTableWidget(0,len(headers));w.setHorizontalHeaderLabels(headers);w.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    w.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows);w.setAlternatingRowColors(True);w.verticalHeader().hide();w.verticalHeader().setDefaultSectionSize(24)
+    w.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems);w.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection);w.setAlternatingRowColors(True);w.verticalHeader().hide();w.verticalHeader().setDefaultSectionSize(24);w.setItemDelegate(CellDelegate(w))
     h=w.horizontalHeader();h.setSectionResizeMode(QHeaderView.ResizeMode.Interactive);h.setSectionsMovable(True);h.setMinimumSectionSize(45);h.setStretchLastSection(False)
     widths=[240,110,110,100,170] if len(headers)==5 else [320,110,165,300]
     for i in range(len(headers)):w.setColumnWidth(i,widths[i])
@@ -172,7 +200,7 @@ def fill(w,rows):
     if getattr(w,'_rows',None)==rows:return
     w._rows=rows
     v=w.verticalScrollBar().value();h=w.horizontalScrollBar().value()
-    selected=w.currentItem();key=w.item(selected.row(),0).text() if selected and w.item(selected.row(),0) else None
+    selected=w.currentItem();key=w.item(selected.row(),0).text() if selected and w.item(selected.row(),0) else None;column=selected.column() if selected else 0
     w.setUpdatesEnabled(False)
     try:
         w.setRowCount(len(rows))
@@ -186,7 +214,8 @@ def fill(w,rows):
                     item.setData(Qt.ItemDataRole.UserRole,None);item.setText(str(value));item.setToolTip(str(value))
         if key is not None:
             match=next((i for i,row in enumerate(rows) if str(row[0])==key),None)
-            if match is not None:w.setCurrentCell(match,0)
+            if match is not None:w.setCurrentCell(match,column)
+            else:w.selectionModel().clear()
         w.verticalScrollBar().setValue(v);w.horizontalScrollBar().setValue(h)
     finally:w.setUpdatesEnabled(True)
 
@@ -194,7 +223,10 @@ def fill(w,rows):
 def folder_tree():
     tree=QTreeWidget();tree.setColumnCount(6)
     tree.setHeaderLabels(['Carpeta','Verificado','Total','Archivos','Solo NAS','Progreso'])
-    tree.setAlternatingRowColors(True);tree.setUniformRowHeights(True)
+    tree.setAlternatingRowColors(True);tree.setUniformRowHeights(False)
+    tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+    tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    tree.setAllColumnsShowFocus(False);tree.setItemDelegate(CellDelegate(tree))
     tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
     tree.header().setSectionsMovable(True);tree.header().setMinimumSectionSize(45)
     for i,w in enumerate((255,110,110,90,80,150)):tree.setColumnWidth(i,w)
@@ -208,7 +240,7 @@ def fill_tree(tree,groups,profile,expanded):
     tree._rows=key
     v=tree.verticalScrollBar().value(); h=tree.horizontalScrollBar().value()
     same_profile=getattr(tree,'_profile',None)==profile
-    selected=tree.currentItem();selection=selected.data(0,Qt.ItemDataRole.UserRole) if same_profile and selected else None
+    selected=tree.currentItem();selection=selected.data(0,Qt.ItemDataRole.UserRole) if same_profile and selected else None;column=max(0,tree.currentColumn())
     tree._profile=profile;tree.setUpdatesEnabled(False);tree.blockSignals(True)
     try:
         tree.clear();items={}
@@ -221,7 +253,7 @@ def fill_tree(tree,groups,profile,expanded):
             item.setData(5,Qt.ItemDataRole.UserRole,pct);items[path]=item
         for path,item in items.items():
             item.setExpanded(path in expanded if expanded is not None else '/' not in path)
-        if selection in items:tree.setCurrentItem(items[selection])
+        if selection in items:tree.setCurrentItem(items[selection],column,QItemSelectionModel.SelectionFlag.ClearAndSelect)
         if same_profile:tree.verticalScrollBar().setValue(v);tree.horizontalScrollBar().setValue(h)
     finally:tree.blockSignals(False);tree.setUpdatesEnabled(True)
 
@@ -735,8 +767,8 @@ class MainWindow(QMainWindow):
         self.phase.setText(animated_phase(phase,active,now-self._phase_animation_start));self.activity.setVisible(active)
         total=d.get('bytes',0);verified=d.get('verified',0);files=d.get('files',0);complete=d.get('complete',0);current=d.get('current') or {};speed=current.get('speed',0);n=current.get('bytes',0);ct=current.get('total',0)
         copying=current.get('phase')=='Copiando' and not d.get('stale');writing=(copying or current.get('phase')=='Reparando bloques' and not d.get('stale'))
-        self.metrics['bytes'].setText(f'{size(verified)} / {size(total)}' if d else '—');self.metrics['files'].setText(f'{complete:,} / {files:,}' if d else '—');self.metrics['speed'].setText(rate_text(d,'write'));self.metrics['verify_speed'].setText(rate_text(d,'read'));self.metrics['eta'].setText(duration(max(0,ct-n)/speed) if speed and not d.get('stale') else '—')
-        self.metrics['global_eta'].setText(total_eta_text(d));self.metrics['global_eta'].setToolTip('Estimación de escritura y relectura SHA-256 mediante medias móviles. No incluye esperas, reintentos, nuevos archivos ni lecturas auxiliares. Última = histórica, no cuenta atrás.')
+        self.metrics['bytes'].setText(f'{size(verified)} / {size(total)}' if d else '—');self.metrics['files'].setText(f'{complete:,} / {files:,}' if d else '—');self.metrics['speed'].setText(rate_text(d,'write'));self.metrics['verify_speed'].setText(rate_text(d,'read'));self.metrics['eta'].setText(duration(current_eta(d)))
+        self.metrics['eta'].setToolTip('Restante de la fase actual mediante la media móvil correspondiente, o velocidad observada si todavía no hay muestras.');self.metrics['global_eta'].setText(total_eta_text(d));self.metrics['global_eta'].setToolTip('Estimación mediante medias móviles de escritura y relectura SHA-256. Parcial = falta una medición de alguna fase; se muestra el trabajo que ya se puede estimar. No incluye esperas, reintentos, nuevos archivos ni lecturas auxiliares. Última = histórica, no cuenta atrás.')
         self.metrics['nas_only'].setText(str(len(self.nas_only_records(d))) if d.get('source_inventory_complete') else 'Sin comprobar')
         for k,kind in (('speed','write'),('verify_speed','read')):
             rate=clean_metrics(d.get('rates')).get(kind)
@@ -885,7 +917,7 @@ def apply_theme(app,theme):
 
 def main():
     DATA.mkdir(parents=True,exist_ok=True)
-    app=QApplication(sys.argv);app.setApplicationName(APP);app.setApplicationVersion(__version__);app.setWindowIcon(icon());app.setQuitOnLastWindowClosed(False)
+    app=QApplication(sys.argv);app.setApplicationName(APP);app.setApplicationDisplayName(APP);app.setApplicationVersion(__version__);app.setWindowIcon(icon());app.setQuitOnLastWindowClosed(False)
     lock=QLockFile(str(DATA/'app.lock'));lock.setStaleLockTime(0)
     if not lock.tryLock(0):QMessageBox.information(None,APP,'La aplicación ya está abierta. Búscala en la bandeja del sistema.');return 0
     legacy_lock=None

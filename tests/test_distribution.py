@@ -89,3 +89,20 @@ def test_prune_unreachable_openssl_pair(tmp_path,monkeypatch):
     monkeypatch.setitem(sys.modules,'pefile',types.SimpleNamespace(PE=PE,DIRECTORY_ENTRY={'IMAGE_DIRECTORY_ENTRY_IMPORT':1,'IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT':2}))
     prune(tmp_path)
     assert {p.name for p in tmp_path.iterdir()}=={'_ssl.pyd','libssl-3.dll','libcrypto-3.dll'}
+
+
+def test_windows_product_resources(tmp_path):
+    from tools.write_version_resources import write_resources
+    write_resources(tmp_path, '1.4.6')
+    core=(tmp_path/'backupdesk-version-info.txt').read_text()
+    launcher=(tmp_path/'BackupDeskAssemblyInfo.cs').read_text()
+    assert "StringStruct('FileDescription', 'Backup Desk')" in core
+    assert "StringStruct('ProductName', 'Backup Desk')" in core
+    assert 'filevers=(1, 4, 6, 0)' in core
+    assert 'AssemblyTitle("Backup Desk")' in launcher
+    assert 'AssemblyProduct("Backup Desk")' in launcher
+    assert 'AssemblyFileVersion("1.4.6.0")' in launcher
+    with pytest.raises(ValueError): write_resources(tmp_path,'1.4.6-test')
+    build=(Path(__file__).resolve().parents[1]/'build.ps1').read_text()
+    assert '--version-file $versionResource' in build
+    assert '$launcherSource $assemblyResource' in build

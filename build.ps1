@@ -26,7 +26,13 @@ if (-not (Test-Path $python)) {
 Run-Checked { & $python -c "import sys; assert sys.version_info[:2] == (3,12) and sys.maxsize > 2**32" }
 Run-Checked { & $python -m pip install -r requirements-build.txt }
 if (-not $SkipTests) { Run-Checked { & $python -m pytest -q } }
-Run-Checked { & $python -m PyInstaller --noconfirm --clean --windowed --onedir --name BackupDesk launch.py }
+$version = (& $python -c "from backup_desk import __version__; print(__version__)").Trim()
+if ($LASTEXITCODE -ne 0) { throw 'No se pudo leer la version' }
+$resourceDir = Join-Path $PSScriptRoot 'build'
+Run-Checked { & $python tools/write_version_resources.py $resourceDir $version }
+$versionResource = Join-Path $resourceDir 'backupdesk-version-info.txt'
+$assemblyResource = Join-Path $resourceDir 'BackupDeskAssemblyInfo.cs'
+Run-Checked { & $python -m PyInstaller --noconfirm --clean --windowed --onedir --name BackupDesk --version-file $versionResource launch.py }
 $built = Join-Path $PSScriptRoot 'dist\BackupDesk\BackupDesk.exe'
 if (-not (Test-Path $built)) { throw 'No se ha generado el ejecutable.' }
 Run-Checked { & $python tools/prune_distribution.py dist/BackupDesk }
@@ -36,7 +42,7 @@ Move-Item -LiteralPath $built -Destination (Join-Path $PSScriptRoot 'dist/Backup
 $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw 'Windows .NET Framework C# compiler not found' }
 Write-Host "Compiling runtime launcher: $launcherSource"
-Run-Checked { & $csc /nologo /target:winexe /platform:x64 /optimize+ /reference:System.Web.Extensions.dll "/out:$built" $launcherSource }
+Run-Checked { & $csc /nologo /target:winexe /platform:x64 /optimize+ /reference:System.Web.Extensions.dll "/out:$built" $launcherSource $assemblyResource }
 if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw 'Runtime launcher executable was not generated' }
 Copy-Item -LiteralPath 'installer/ensure-runtime.ps1' -Destination 'dist/BackupDesk/ensure-runtime.ps1'
 
@@ -51,8 +57,6 @@ Run-Checked { & (Join-Path $PSScriptRoot 'dist/BackupDesk/check-runtime.ps1') }
 Write-Host "Aplicacion generada: $built" -ForegroundColor Green
 Write-Host 'Puedes copiar la carpeta dist\BackupDesk completa a otro ordenador sin instalar Python en el.'
 
-$version = (& $python -c "from backup_desk import __version__; print(__version__)").Trim()
-if ($LASTEXITCODE -ne 0) { throw 'No se pudo leer la version' }
 Set-Content -LiteralPath (Join-Path $PSScriptRoot 'dist\BackupDesk\VERSION') -Value $version -Encoding ascii
 if ($ReleaseRepository) {
     if ($ReleaseRepository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'Repositorio invalido' }

@@ -555,3 +555,97 @@ def test_interrupted_reconciliation_does_not_replace_previous_inventory(project)
     d=observer.snapshot()
     assert d['complete']==previous['complete'] and d['verified']==previous['verified']
     assert d['inventory_reconciling'] and d['inventory_time']==previous['inventory_time']
+
+
+def test_windows_telemetry_falls_back_to_previous_reader(tmp_path,monkeypatch):
+    from contextlib import contextmanager
+    path=tmp_path/'status.json';eng.atomic_json(path,{'schema':1,'phase':'Copiando','time':123})
+    monkeypatch.setattr(io,'WINDOWS',True)
+    @contextmanager
+    def unsupported(*args):
+        raise OSError('SMB server rejects requested open flags')
+        yield
+    monkeypatch.setattr(io,'win_open',unsupported)
+    assert eng.read_telemetry(path)['phase']=='Copiando'
+    assert eng.read_telemetry(tmp_path/'missing.json') is None
+    path.write_text('{invalid',encoding='utf-8')
+    with pytest.raises(OSError,match='alternativa'):eng.read_telemetry(path)
+
+
+def test_remote_upgrade_writer_and_reader_live_metrics(project,monkeypatch):
+    # Exercise actual telemetry files and OS lock, including Windows CI.
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    previous=read_json(writer.store.snapshot)
+    legacy={k:v for k,v in previous.items() if k not in ('rates','estimated_seconds','estimated_missing','inventory_time','group_schema')}
+    legacy.update(phase='Copiando',time=time.time(),current={'phase':'Copiando','file':'old.mov','total':1000,'bytes':200,'speed':200})
+    with io.project_lock(writer.store.meta/'lock') as lock:
+        eng.atomic_json(writer.store.snapshot,legacy)
+        reader.observe_without_disk();assert events[-1]['remote_active'] and events[-1]['current']['file']=='old.mov'
+        # Upgrade the writer; no change in reader installation/profile.
+        writer.session='upgraded-writer';writer.lease=eng.Lease(lock)
+        writer.entries=[eng.Entry('done.mov',100,1,'Verificado'),eng.Entry('new.mov',1000,1,'En curso')]
+        writer.last_scan=time.time();writer.phase='Copiando';writer.current={'phase':'Copiando','file':'new.mov','total':1000,'bytes':300,'speed':200}
+        writer.metrics.rates={'write':{'rate':100,'last':200,'time':time.time()},'read':{'rate':50,'last':75,'time':time.time()}}
+        writer.update(force=True,publish=True)
+        with writer.heartbeat():
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                a=read_json(writer.store.activity,{})
+                if a and a.get('session')==writer.session:break
+                time.sleep(.01)
+            else:pytest.fail('Heartbeat was not published')
+            reader.observe_without_disk();d=events[-1]
+            assert d['remote_active'] and not d['inventory_lagging']
+            assert d['verified']==100 and d['files']==2 and d['current']['file']=='new.mov'
+            assert d['rates']==writer.metrics.rates and d['estimated_seconds']==27
+            # A local update that is not written must not advertise newer inventory.
+            published=writer._published_inventory_time
+            writer.current['bytes']=400;writer.update(force=True,shared=False)
+            assert writer._published_inventory_time==published
+            assert writer.last_snapshot['estimated_seconds']==26
+        writer.lease=None
+
+
+def test_remote_freshness_uses_observed_advancement_when_clocks_differ(project):
+    _,_,p=project;reader=eng.Engine(p,lambda _:None)
+    data={'host':'writer','session':'s','time':time.time()-300}
+    assert not reader._recent_telemetry('inventory',data)
+    assert reader._recent_telemetry('inventory',{**data,'time':data['time']+1})
+    assert not reader._recent_telemetry('inventory',data)
+
+
+def test_newer_terminal_heartbeat_does_not_revive_older_active_inventory(project):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    snap=read_json(writer.store.snapshot);snap.update(phase='Copiando',time=time.time()-1)
+    eng.atomic_json(writer.store.snapshot,snap)
+    eng.atomic_json(writer.store.activity,{**snap,'phase':'Al día','time':time.time()})
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(writer.store.meta/'lock'):
+        reader.observe_without_disk();assert not events[-1]['remote_active']
+
+
+def test_remote_publication_failure_announced_without_losing_last_inventory(project,monkeypatch):
+    src,_,p=project;put(src,'clip',b'data');writer=eng.Engine(p,lambda _:None,client_id='writer');ready(writer)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    original=eng.atomic_json
+    with io.project_lock(writer.store.meta/'lock') as lock:
+        writer.lease=eng.Lease(lock);writer.phase='Copiando';writer.current={'phase':'Copiando','file':'new.mov','total':100,'bytes':20,'speed':10}
+        published=writer._published_inventory_time
+        def fail_inventory(path,data):
+            if path==writer.store.snapshot:raise PermissionError('test SMB rename contention')
+            return original(path,data)
+        monkeypatch.setattr(eng,'atomic_json',fail_inventory)
+        writer.update(force=True,publish=True)
+        assert writer._published_inventory_time==published
+        with writer.heartbeat():
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                a=read_json(writer.store.activity,{})
+                if a and a.get('inventory_publish_error'):break
+                time.sleep(.01)
+            else:pytest.fail('Heartbeat did not report publication failure')
+            reader.observe_without_disk();d=events[-1]
+            assert d['remote_active'] and d['inventory_lagging'] and d['verified']==4
+            assert 'test SMB rename contention' in d['monitor_error']
+        writer.lease=None

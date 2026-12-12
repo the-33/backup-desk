@@ -1,39 +1,49 @@
-# Backup Desk 1.4.5 — automatización de fuentes de release
+# Backup Desk 1.4.6 — correcciones de monitorización, estimaciones e interfaz
 
-Parche de infraestructura únicamente. No cambia la versión, el motor, la UI, el instalador ni el actualizador. Aplicar sobre main con el código de la 1.4.5 ya incorporado; no mover ni recrear el tag v1.4.5.
+Parche incremental para main después de la automatización de fuentes de la 1.4.5 (b6c7b0b). No mover tags publicados. Mantiene el actualizador de la 1.4.5 para que esta actualización sirva como prueba de su comportamiento real. No cambia el formato de los checkpoints ni las reglas de escritura exclusiva/no sobrescritura.
 
-## Aplicar
+## Aplicar y validar
 
 ```powershell
 Set-Location C:\Projects\BackupDesk
-Expand-Archive "$HOME\Downloads\OperaGX\BackupDesk-1.4.5-source-ci.zip" -DestinationPath . -Force
+Expand-Archive "$HOME\Downloads\OperaGX\BackupDesk-1.4.6.zip" -DestinationPath . -Force
 .\.venv\Scripts\python.exe -m pytest -q
 git add -A
 git diff --cached --stat
-git commit -m "ci: attach verified Qt sources to draft releases"
+git commit -m "fix: remote telemetry, partial ETA and desktop selection polish"
 git push origin main
-```
-
-## Completar la release existente
-
-```powershell
-gh workflow run attach-release-sources.yml --ref main -f tag=v1.4.5
-gh run list --workflow attach-release-sources.yml --limit 5
 gh run watch --exit-status
 ```
 
-Seleccionar la ejecución **Attach Qt sources to existing draft** (no la compilación normal de main). Al terminar correctamente:
+Validación local: 162 pruebas correctas, un módulo Qt omitido. No se ha ejecutado Windows ni se dispone de la NAS real. El color inactivo usa un 30 % de acento sobre el fondo alterno/nativo; la apariencia exacta debe verificarse en Windows. El estilo Fusion y el dibujo nativo de la barra se conservan. Se identificaron cambios de telemetría susceptibles de explicar la regresión, pero solo la prueba real puede confirmar la causa.
+
+## Release
 
 ```powershell
-gh release view v1.4.5
+git tag -a v1.4.6 -m "Backup Desk 1.4.6 - Remote monitoring and desktop polish"
+git push origin v1.4.6
+gh run watch --exit-status
+$dest = "$HOME\Downloads\OperaGX\BackupDesk-v1.4.6"
+gh release download v1.4.6 --pattern 'BackupDesk-*' --dir $dest
+gh release view v1.4.6
+.\.venv\Scripts\python.exe tools/verify_release.py "$dest\BackupDesk-windows-x64.zip"
+foreach ($name in @('BackupDesk-Setup-windows-x64.exe','BackupDesk-windows-x64.zip')) {
+    $file = Join-Path $dest $name
+    $expected = ((Get-Content "$file.sha256" -Raw).Trim() -split '\s+')[0]
+    if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) { throw "Hash incorrecto: $name" }
+    Write-Host "SHA256 correcto: $name"
+}
 ```
 
-Deben existir los seis artefactos originales y los dos archivos fuente oficiales. La acción no publica la release. Tras revisar los resultados, `gh release edit v1.4.5 --draft=false --prerelease=false --latest`.
+Comprobar ocho assets (seis originales y dos fuentes Qt verificadas por CI), no publicar si CI o auditoría fallan. No se necesita descargar manualmente las fuentes de 441 MiB. Una vez revisado: `gh release edit v1.4.6 --draft=false --prerelease=false --latest`.
 
-## Versiones futuras
+## Prueba real del actualizador (desde 1.4.5)
 
-Los builds por tag descargarán y verificarán ambos archivos antes de crear el borrador. Las fuentes permanecen fuera del ZIP/EXE de la aplicación. Los builds normales de main y PR no descargan los archivos de 441 MiB. Si cambia Qt/PySide/Shiboken, revisar y actualizar los pins oficiales en `tools/qt_release_sources.py`; no se aceptan versiones desconocidas ni hashes calculados a partir de una descarga no confiable.
+Antes de publicar, dejar la ventana abierta en PC1 y Backup Desk en bandeja en PC2; activar búsqueda e instalación automáticas. No pulsar búsqueda manual. Comprobar la detección en el siguiente sondeo (3 min nominales, con backoff), progreso en ventana del PC1, tooltip de PC2 y progreso al pulsar su icono, cierre ordenado tras el archivo activo y recuperación del modo anterior. El tiempo total depende de descarga y de la finalización segura del archivo activo. Confirmar versión 1.4.6 en ambos, sin reinstalar manualmente. El nombre del proceso en Detalles de Windows puede continuar siendo BackupDesk-core.exe, pero el nombre de producto y descripción deben ser Backup Desk.
 
-El workflow manual comprueba el manifiesto frente al commit del tag, rechaza releases publicadas y no sobrescribe assets. Si se reejecuta, verifica los archivos ya presentes y solo sube los que faltan. Evitar publicar o editar el mismo borrador durante la ejecución.
+## Pruebas de monitorización y UI
 
-Validación local: 154 tests correctos, 1 módulo gráfico omitido. Las pruebas nuevas simulan descargas/API y verifican rechazo de versiones/hash incorrectos, borradores publicados y reejecución. No se ha ejecutado la acción remota ni descargado los archivos reales en este entorno. La automatización de fuentes oficiales no certifica que se hayan recuperado todos los materiales de compilación específicos del wheel.
+- Conectar el SSD solo a PC1, reanudar, verificar que PC2 muestra actividad remota y que se refrescan inventario y porcentajes en los dos. Comprobar velocidades de copia y verificación, restante archivo y restante total (parcial si falta una medición; completo cuando existan ambas). Si no hay transferencia activa, las velocidades históricas deben estar marcadas como últimas.
+- Las filas de niveles 1 y 2 deben tener al menos 24 px y las inferiores al menos 20 px. Seleccionar una celda fuera de la columna carpeta y cambiar de foco; comprobar el acento suavizado y que se conserva al actualizar la tabla.
+- Si sigue mostrando Esperando disco, copiar en ambos ordenadores las líneas recientes de `backup.log` y comprobar el estado de la telemetría NAS. No pulsar Verificar todo ni borrar metadatos. El mensaje de diagnóstico distingue errores de lectura/publicación y desfase de inventario. Revisar la antigüedad de status.json y activity.json desde ambos equipos y los identificadores de sesión/host, no modificar los archivos.
+- La prueba de bloqueo SMB aislada sigue disponible en `tools/smb-lock-check.ps1`; realizarla fuera del respaldo real con las instrucciones de README.md. No se ha certificado desde este entorno la exclusión mutua de la NAS física.

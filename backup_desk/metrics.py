@@ -40,7 +40,9 @@ class TransferMetrics:
         self.previous = (now, n)
         speed = delta/dt
         old = self.rates.get(kind, {}).get('rate', speed)
-        alpha = min(.6, max(.08, 1-math.exp(-dt/8)))
+        # Time-weighted EMA: frequent 4 MiB callbacks must not give tiny
+        # intervals the same weight as a multi-second transfer sample.
+        alpha = -math.expm1(-dt/8)
         self.rates = {**self.rates, kind: {'rate': old+(speed-old)*alpha, 'last': speed, 'time': time.time()}}
 
 
@@ -67,13 +69,32 @@ def remaining_work(snapshot):
     return max(0, write), max(0, read)
 
 
-def estimate(snapshot):
+def estimate_info(snapshot):
+    """Return (seconds, missing phase rates). Partial ETA is a known-work estimate."""
     rates = clean_metrics(snapshot.get('rates'))
     w, r = remaining_work(snapshot)
-    if not snapshot.get('scan_time') or snapshot.get('inventory_reconciling') or snapshot.get('inventory_lagging'): return None
-    if not w and not r: return 0
-    if (w and 'write' not in rates) or (r and 'read' not in rates): return None
-    return (w/rates['write']['rate'] if w else 0)+(r/rates['read']['rate'] if r else 0)
+    if not snapshot.get('scan_time') or snapshot.get('inventory_reconciling') or snapshot.get('inventory_lagging'):
+        return None, []
+    work = [(kind, amount) for kind, amount in (('write', w), ('read', r)) if amount]
+    if not work: return 0, []
+    missing = [kind for kind, amount in work if kind not in rates]
+    known = [(kind, amount) for kind, amount in work if kind in rates]
+    if not known: return None, missing
+    return sum(amount/rates[kind]['rate'] for kind, amount in known), missing
+
+
+def estimate(snapshot):
+    return estimate_info(snapshot)[0]
+
+
+def current_eta(snapshot):
+    """Use phase-specific moving averages, falling back only without samples."""
+    c = snapshot.get('current') or {}
+    if snapshot.get('stale') or not c: return None
+    phase = c.get('phase')
+    kind = 'write' if phase in WRITE_PHASES else 'read' if phase in READ_PHASES else None
+    speed = clean_metrics(snapshot.get('rates')).get(kind, {}).get('rate', c.get('speed', 0))
+    return max(0, c.get('total', 0)-c.get('bytes', 0))/speed if speed > 0 else None
 
 
 def inventory_only(snapshot):
