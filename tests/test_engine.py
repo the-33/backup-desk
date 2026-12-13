@@ -1012,7 +1012,8 @@ def test_move_duplicate_already_published_by_old_version(project,monkeypatch):
     assert w.store.get('old/clip.mov') is None
     history=list((w.store.meta/'moves/history').glob('*.json')); assert len(history)==1
     rec=read_json(history[0]); assert rec['duplicate']
-    assert (p.destination/rec['recovery_copy']).read_bytes()==b'unique content'
+    assert rec['recovery_copy'] is None and rec['duplicate_cleanup']
+    assert not list((w.store.meta/'moves/duplicates').rglob('*.mov'))
     assert read_json(w.store.meta/'project.json')['schema']==2
 
 
@@ -1067,14 +1068,14 @@ def test_unsafe_move_keeps_original(project,monkeypatch,mode):
     if mode=='collision': assert (p.destination/'new.mov').read_bytes()==b'bad'
 
 
-def test_move_partial_preserved_and_no_repeat(project,monkeypatch):
+def test_move_matching_partial_reclaimed_and_no_repeat(project,monkeypatch):
     src,_,p=project; f=put(src,'old.mov',b'abcdef'); w=new(p); ready(w); f.rename(src/'new.mov')
     part=put(w.store.parts,eng.key('new.mov')+'.part',b'abc')
     hints=put(w.store.parts,eng.key('new.mov')+'.checkpoints',b'old hints')
     monkeypatch.setattr(w,'copy_file',lambda *a,**k:pytest.fail('Reupload'))
     ready(w); ready(w)
     assert (p.destination/'new.mov').read_bytes()==b'abcdef'
-    assert part.read_bytes()==b'abc' and hints.read_bytes()==b'old hints'
+    assert not part.exists() and not hints.exists()
     assert len(list((w.store.meta/'moves/history').glob('*.json')))==1
     assert not w.last_snapshot['reconciliation']['moves']
 
@@ -1361,3 +1362,100 @@ def test_invalid_regex_in_ui_policy_is_a_validation_error(project):
     policy,rev,_=requests.current_policy(p)
     with pytest.raises(ValueError):requests.enqueue(p,'policy',asdict(replace(policy,bckignore='[z-a]')),rev)
     assert not requests.pending(w.store) and requests.current_policy(p)[0]==Policy()
+
+
+def test_move_mismatched_partial_retained(project):
+    src,_,p=project; f=put(src,'old.mov',b'abcdef'); w=new(p); ready(w); f.rename(src/'new.mov')
+    part=put(w.store.parts,eng.key('new.mov')+'.part',b'xyz')
+    hints=put(w.store.parts,eng.key('new.mov')+'.checkpoints',b'other hints')
+    ready(w)
+    assert (p.destination/'new.mov').read_bytes()==b'abcdef'
+    assert part.read_bytes()==b'xyz' and hints.read_bytes()==b'other hints'
+
+
+def test_move_cleanup_retries_after_duplicate_unlink(project,monkeypatch):
+    from backup_desk import moves
+    src,_,p=project; f=put(src,'old/clip.mov',b'unique content'); w=new(p); ready(w)
+    dest=src/'new/clip.mov'; dest.parent.mkdir(); f.rename(dest)
+    f.parent.rmdir()
+    duplicate=put(p.destination,'new/clip.mov',dest.read_bytes())
+    st=dest.stat(); w.store.save(eng.Entry('new/clip.mov',st.st_size,st.st_mtime_ns),duplicate,hashlib.sha256(dest.read_bytes()).hexdigest())
+    original=moves.MoveExecutor._remove_verified
+    def fail(self,*args):
+        original(self,*args)
+        raise OSError('disconnect after duplicate cleanup')
+    with monkeypatch.context() as m:
+        m.setattr(moves.MoveExecutor,'_remove_verified',fail)
+        ready(w)
+    assert (w.store.meta/'moves/pending.json').exists()
+    other=new(p); ready(other)
+    assert not (w.store.meta/'moves/pending.json').exists()
+    assert duplicate.read_bytes()==b'unique content'
+    assert not (p.destination/'old').exists()
+    assert len(list((w.store.meta/'moves/history').glob('*.json')))==1
+
+
+def test_case_only_rename_is_visible_without_reupload(project,monkeypatch):
+    src,_,p=project; f=put(src,'CLIP.mov',b'abc'); w=new(p); ready(w)
+    intermediate=src/'intermediate.mov'; f.rename(intermediate); intermediate.rename(src/'clip.mov')
+    monkeypatch.setattr(w,'copy_file',lambda *a,**k:pytest.fail('Reupload'))
+    ready(w)
+    assert w.store.get('CLIP.mov')['rel']=='CLIP.mov'
+    assert (p.destination/'CLIP.mov').read_bytes()==b'abc'
+    assert any(g.get('case_only') for g in w.last_snapshot['reconciliation']['moves'])
+    assert not w.last_snapshot['reconciliation']['deleted']
+
+
+def test_duplicate_cleanup_refuses_if_committed_target_changed(project,monkeypatch):
+    from backup_desk import moves
+    src,_,p=project; f=put(src,'old.mov',b'unique content'); w=new(p); ready(w)
+    dest=src/'new.mov'; f.rename(dest)
+    duplicate=put(p.destination,'new.mov',dest.read_bytes())
+    st=dest.stat(); w.store.save(eng.Entry('new.mov',st.st_size,st.st_mtime_ns),duplicate,hashlib.sha256(dest.read_bytes()).hexdigest())
+    def fail(*args): raise OSError('disconnect before cleanup')
+    with monkeypatch.context() as m:
+        m.setattr(moves.MoveExecutor,'_remove_verified',fail)
+        ready(w)
+    pending=w.store.meta/'moves/pending.json'; assert pending.exists()
+    stash=next((w.store.meta/'moves/duplicates').rglob('*.mov'))
+    duplicate.write_bytes(b'changed content')
+    ready(new(p))
+    assert pending.exists() and stash.read_bytes()==b'unique content'
+    assert duplicate.read_bytes()==b'changed content'
+
+
+def test_move_cleanup_keeps_source_empty_directory(project):
+    src,_,p=project; f=put(src,'old/clip.mov',b'abc'); w=new(p); ready(w)
+    f.rename(src/'new.mov'); ready(w)
+    assert (p.destination/'old').is_dir()
+    assert (p.destination/'new.mov').read_bytes()==b'abc'
+
+
+def test_release_reconciles_legacy_project_then_applies_observer_policy(project,monkeypatch):
+    from backup_desk import requests
+    from dataclasses import asdict
+    src,_,p=project
+    clip=put(src,'MAKING_OF/clip.mov',b'camera original')
+    gone=put(src,'VIDEO/unused.xml',b'xml')
+    ignored=put(src,'VIDEO/temporary.tmp',b'auxiliary data')
+    first=new(p); ready(first)
+    assert read_json(first.store.meta/'project.json')['schema']==1
+    target=src/'MAKING_OF/DIA_1/clip.mov'; target.parent.mkdir(); clip.rename(target)
+    gone.unlink(); ignored.unlink()
+    second=new(replace(p,id='new-client'))
+    monkeypatch.setattr(second,'copy_file',lambda *a,**k:pytest.fail('Unexpected reupload'))
+    ready(second)
+    assert (p.destination/'MAKING_OF/DIA_1/clip.mov').read_bytes()==b'camera original'
+    assert not (p.destination/'MAKING_OF/clip.mov').exists()
+    assert read_json(second.store.meta/'project.json')['schema']==2
+    assert {r['rel'] for r in second.last_snapshot['conflict_rows']}=={'VIDEO/unused.xml','VIDEO/temporary.tmp'}
+    policy,rev,_=requests.current_policy(p)
+    ident=requests.enqueue(p,'policy',asdict(replace(policy,deleted='keep',bckignore='*.tmp')),rev)
+    second.cycle(); assert requests.result_for(p,ident)['ok']
+    rows=second.last_snapshot['conflict_rows']; assert len(rows)==1 and rows[0]['rel']=='VIDEO/unused.xml' and not rows[0]['editable']
+    policy,rev,_=requests.current_policy(p)
+    ident=requests.enqueue(p,'policy',asdict(replace(policy,deleted='delete')),rev)
+    second.cycle(); assert requests.result_for(p,ident)['ok']
+    assert not (p.destination/'VIDEO/unused.xml').exists()
+    assert (p.destination/'VIDEO/temporary.tmp').read_bytes()==b'auxiliary data'
+    assert not second.last_snapshot['conflict_rows']

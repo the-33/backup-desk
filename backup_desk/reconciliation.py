@@ -59,6 +59,9 @@ def plan_reconciliation(entries, catalog, excluded, digest_for, *, complete, det
     if detect_moves:
         for k,e in present.items():
             candidates=old_by_size.get(e.size)
+            if k in catalog and catalog[k]['rel']!=e.rel:
+                if candidates: unknown_sizes.add(e.size)
+                continue
             if not candidates:
                 continue
             # Already backed up at the new path? Also include these: prior
@@ -94,6 +97,11 @@ def plan_reconciliation(entries, catalog, excluded, digest_for, *, complete, det
     result['deleted']=[r['rel'] for k,r in missing.items() if r['rel'] not in result['unclassified'] and k not in consumed and (not detect_moves or record_size(r) not in unknown_sizes)]
     for k,e in present.items():
         r=catalog.get(k)
+        if r and r['rel']!=e.rel:
+            # The manifest key is case-insensitive even on a case-sensitive
+            # destination. Never create a second path or overwrite this key.
+            result['moves'].append({'old':[r['rel']],'new':[e.rel],'sha256':r.get('sha256'),'duplicate':False,'unique':False,'case_only':True,'reason':'Cambio de mayúsculas/minúsculas: revisión necesaria'})
+            continue
         if r and (r.get('source')!=e.sig or r.get('conflict')):
             result['modified'].append(e.rel)
     return result

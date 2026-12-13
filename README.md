@@ -1,6 +1,6 @@
 # Backup Desk
 
-**Resumable, non-destructive, integrity-verified file backups for Windows.**
+**Resumable, integrity-verified file backups for Windows, with explicit lifecycle policies.**
 
 Backup Desk monitors a folder on a local or removable drive, backs up stable files to local, removable or shared filesystem storage, and keeps an inventory so that another Windows computer with access to the same backup can monitor or resume it. No specific network topology, VPN or tunnelling product is required. It is designed for large files and removable media, but is not limited to audiovisual projects.
 
@@ -10,7 +10,7 @@ Backup Desk monitors a folder on a local or removable drive, backs up stable fil
 - Volume identification independent of drive letters, with a physical-device fingerprint when available.
 - Stability checks and Windows file-sharing restrictions to avoid copying files still open for writing.
 - Resumable transfers with durable SHA-256 checkpoints every 64 MiB, configurable I/O blocks, and selective repair of damaged temporary ranges.
-- Full independent SHA-256 read-back before a temporary file is published. Existing destination files are never overwritten by the engine; conflicting versions are stored separately. Deleting a source file does not delete its backup.
+- Full independent SHA-256 read-back before publication. By default, conflicting versions are stored separately and source deletions require a decision. Opt-in policies allow verified replacement or deletion.
 - Shared inventory, exclusive filesystem project locks and remote activity monitoring. No shared SQLite database or additional server agent.
 - Native Qt Widgets interface, light/dark/system themes, Windows accent, resizable panes, transfer statistics, tray controls and deduplicated completion notifications.
 - Per-user Windows installation and automatic updates from stable public GitHub releases, with three-minute background polling and window/tray-aware progress.
@@ -79,14 +79,14 @@ SampleProject_BACKUP/
   VIDEO/...
   AUDIO/...
   .backup-desk/
-    project.json       # immutable project identity
+    project.json       # project identity and versioned shared policy
     disk.json          # optional physical drive fingerprint
     lock               # persistent file; exclusive SMB handle is the lock
     status.json        # recent shared activity and inventory snapshot
     activity.json      # compact heartbeat of the exclusive writer (1.4.2+)
     records/           # per-file SHA-256 verification manifests
     partials/          # incomplete data and checkpoint journals
-    conflicts/         # separate verified versions, never overwrite originals
+    conflicts/         # separate verified versions and verified replacement staging
 ```
 
 Do not edit or delete the metadata, checkpoints, partial files, lock or manifests. Never force-unlock a project by deleting its lock file. The monitor reports remote activity only when recent telemetry and an incompatible lock indicate it. Version 1.4.2 publishes the scanning phase before reconciliation, refreshes compact activity independently of file transfers, and retains the older status.json schema for mixed 1.4.x clients. Offline or stale snapshots are not live status.
@@ -117,13 +117,25 @@ Starting with 1.4.7, the read-only monitor can fall back to Windows file attribu
 
 The compact heartbeat is best-effort telemetry while the writer holds the existing exclusive project lock. The full status remains compatible with 1.4.0/1.4.1. Older observers do not read the compact heartbeat. Logs include the duration of successful reconciliations and the scan UI reports examined files rather than an invented percentage.
 
+## File lifecycle and shared policies (1.5.0)
+
+Upgrade **all** clients before resuming the same project. A project may switch its shared marker to schema 2 when a policy, decision or move is committed. Older clients cannot write to that project; downgrading the marker manually is unsafe. The existing `.rodaje-backup` or `.backup-desk` namespace is kept.
+
+The first successful full scan compares current source paths against historical manifests. Unique SHA-256 matches are checked again against the actual destination before journaled, non-overwriting relocation. Earlier duplicate uploads can be reclaimed after the new manifest and history are committed and the surviving copy is verified. Partials for known moved paths are reclaimed only if they match a prefix of the verified file; unmatched partials are retained. Empty destination ancestors are removed only if they no longer exist in the source. Ambiguous matches and case-only path changes are visible for review and are not automatically mutated. Identical content is evidence for reconciliation, not proof of the user's original intent: if separate identical files must remain independent, disable automatic move detection.
+
+In **Avisos y errores > Conflictos**, the tree shows paths from the root, with sortable columns, multi-selection and recursive folder choices. Edit the action in one selected row to propagate compatible choices. Apply decisions explicitly. Automatically kept discrepancies remain visible with disabled action controls. Decisions and shared policy edits can be submitted by an observer; they are recorded in the request inbox and revalidated by a writer with the actual source and exclusive lease. The receipt confirms registration, not successful execution.
+
+The profile dialog offers modified-file policies (keep both, verified replacement, ask) and deleted-file policies (ask, keep, delete). Defaults are keep both and ask. Policy changes are retroactive to unresolved discrepancies; stale decisions are invalidated. Historical multi-version manifests without sufficient checksums can require manual review; displaced legacy primaries lacking a recorded hash remain in recovery. No blanket purge of historical variants is performed. Keep independent copies before enabling destructive policies.
+
+The per-project `.bckignore` uses Git-style patterns; the last matching backup rule overrides all optional nested `.gitignore` rules, including explicit inclusion inside an ignored directory. Rules cannot override reserved metadata or unsafe path checks. Ignored files are not treated as deleted. The editor previews backup rules; nested Git rules are evaluated during real scans. Shared rule blobs and policies are stored in the destination metadata, not on the original drive.
+
 ## Safety model and limitations
 
 - The source is opened for reading only. Windows sharing restrictions reject concurrent incompatible writers; the engine waits for stable size/mtime. A closed file may still be incomplete (for example, an interrupted camera-card ingest). For critical ingestion, stage files outside the monitored folder and move completed files into it.
 - Each 64 MiB extent is checkpointed after flushing its data. Resume reconstructs the complete source hash locally; normally it reads only the last committed remote extent and any uncommitted suffix before resuming the write. A damaged or incompatible journal falls back to comparison. The final temporary file is always independently read back in full and checked before non-overwriting publication. Checkpoints alone are not evidence of final integrity.
 - Normal rescans use registered size and modification timestamps for speed; **Verificar todo** performs full auditing to detect changed content with identical metadata. Verification reads back from the destination; network storage can consume roughly twice the network traffic of the original material.
 - Concurrent access requires the same underlying filesystem to enforce exclusive file opens and non-overwriting publication across all clients. SMB shares and local Windows filesystems are the intended backends; independently synced cloud folders, copies on separate drives and filesystems that do not honor these semantics cannot coordinate reliably. Test network storage on your actual server from two Windows clients. The Linux tests exercise local filesystem semantics and injected faults, not real Windows SMB sessions.
-- A failed data I/O abandons the current write session; the next cycle acquires a new lock and reconciles manifests before resuming. No verified files are overwritten. Inventory and heartbeat are advisory atomic JSON publications without a durability flush; verified manifests, project identity and checkpoints retain their durability operations.
+- A failed data I/O abandons the current write session; the next cycle acquires a new lock and reconciles manifests before resuming. Only an explicit lifecycle policy or revalidated manual decision authorizes replacement/deletion; ordinary publication remains non-overwriting. Inventory and heartbeat are advisory atomic JSON publications without a durability flush; verified manifests, project identity and checkpoints retain their durability operations.
 - The monitor polls the project marker, inventory, heartbeat and lock independently with bounded in-flight requests. It keeps historical data when a request fails, marks uncertainty explicitly and does not infer a live transfer solely from lock occupancy. A disconnected observer cannot receive new progress until it can access the storage again.
 - A backup is not a substitute for multiple independent copies. A single NAS may fail or lose data, and a flush cannot guarantee survival of a server or disk failure. Do not delete the only original after seeing 100% in the app.
 - Long SMB calls can block until the OS times out; animation is not proof of network progress. Automatic recovery does not guarantee uninterrupted operation. Do not edit the backed-up files with other software.
@@ -150,7 +162,7 @@ Also verify:
 - No copying during an open writer, even after the stability interval.
 - Recovery after app/PC restart, drive-letter change and network interruption.
 - Partial/checkpoint reuse after moving the source drive to the other computer; monitor progress on the first computer without the drive.
-- Non-overwrite behavior when a source changes and preservation of destination files when their sources are removed.
+- Default non-overwrite behavior, manual deletion decisions, and opt-in verified replacement/deletion on disposable files. Check retroactive moves, interrupted transactions and shared policy changes.
 - Tray controls, light/dark theme, startup, and release update behavior.
 
 ## Development and releases

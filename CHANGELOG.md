@@ -1,30 +1,36 @@
 # Changelog
 
-## Unreleased — 1.5.0 development, stage D
+## 1.5.0 — Storage-independent lifecycle management
+
+- Complete the release integration of stages A–D and 1.4.10. Reclaim a verified redundant move copy only after committing the new manifest and history; recover cleanup after interrupted unlink. Remove known matching partial prefixes and their hints, retaining mismatches. Remove only empty destination ancestors absent from the source.
+- Flag case-only path changes for review instead of creating a second file with the same case-insensitive manifest key. Ambiguous moves and insufficient historical version manifests remain conservative review cases.
+- Update documentation, migration and version consistency tests. Actual Windows/SMB acceptance and distribution audit remain required.
+
+### Stage D
 
 - Reuse the existing warnings/errors tab for a hierarchical conflict tree, including file/folder actions, native multi-selection, recursive bulk choices, sortable columns, disabled automatic actions and visible ambiguous moves. Preserve staged choices by content token and policy revision, expansion, scroll and selection across refreshes and profile switches; do not remove rows on incomplete observations.
 - Add profile policy and exclusion editor at creation and editing, with shared settings, explicit destructive-policy confirmation, pattern validation and a per-path `.bckignore` preview. Nested Git rules remain evaluated by the engine during scanning.
 - Submit policy changes and manual decisions through an immutable shared request inbox, independent of the current writer lock. The actual source owner consumes requests after transaction recovery and before a complete scan. Record acknowledgements, prevent stale-policy requests, and make policy commit replay safe. A receipt acknowledges registration, not successful execution; actual conflicts remain until the inventory confirms resolution.
-- Keep storage request I/O off the Qt UI thread, retain pending request identifiers locally, and prevent updater handoff during submissions. Existing source/data durability and exclusivity safeguards remain in place. Qt/Windows CI and real storage acceptance remain release gates. Do not tag this intermediate build.
+- Keep storage request I/O off the Qt UI thread, retain pending request identifiers locally, and prevent updater handoff during submissions. Existing source/data durability and exclusivity safeguards remain in place. Qt/Windows CI and real storage acceptance remain release gates. Stage D was an intermediate build.
 
 ### Stage C
 
 - Reevaluate missing and modified records under the current shared policy, including previously verified conflict variants. Keep automatically conserved discrepancies visible; bind explicit decisions to source signature, manifest and policy revision.
 - Add restartable delete and replacement transactions under the exclusive lease, with verified staging, persistent intent, recovery before scanning, manifest update and committed history before reclaiming old data. Never overwrite an untracked primary or delete an ambiguous legacy version history. Retain displaced legacy primaries lacking a historical checksum in recovery.
-- Expose conflict rows and a lease-bound decision submission API for the next UI stage. Do not distribute this development build; UI, multi-client decision scheduling, remaining legacy cleanup cases and actual Windows/SMB validation remain release gates.
+- Expose conflict rows and a lease-bound decision submission API for the next UI stage. Stage C was an intermediate build; actual Windows/SMB acceptance remains required.
 
 ### Stage B
 
 - Execute unique, canonical, SHA-256-confirmed moves under the exclusive lease, using a persistent intent and no-replace namespace changes. Recover interrupted moves before normal scanning and transfer.
 - Reconcile already published duplicates by preserving redundant content in the internal recovery area, with a persistent history. Leave ambiguous matches, conflicting manifests and partials untouched.
-- Switch the shared marker to schema 2 before the first move, blocking incompatible public clients. Automatic deletion/replacement and conflict/policy UI remain release gates.
+- Switch the shared marker to schema 2 before the first move, blocking incompatible public clients. Automatic deletion/replacement and conflict/policy UI were added in subsequent stages.
 
 ### Stage A
 
 - Shared versioned policy model with immutable `.bckignore` rule files and atomic policy commits; schema-1 projects retain conservative defaults.
 - Git-style rules and optional nested `.gitignore` evaluation with explicit backup-rule precedence. Excluded historical records remain backed up and are not classified as deleted.
 - Retroactive, advisory SHA-256 reconciliation of historical manifests, including candidate moves, duplicate candidates, unknown/ambiguous matches and actual missing paths. Candidate new uploads are deferred pending the transactional executor.
-- No new destructive operations are enabled in this stage. Policy UI, journaled move/delete/replace execution, conflict tree and real multi-client acceptance tests remain release gates. Do not tag this development stage.
+- Stage A was read-only reconciliation; execution and UI were added in subsequent stages.
 
 ## 1.4.10 — Storage-independent monitoring and recovery
 

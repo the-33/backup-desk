@@ -613,9 +613,12 @@ class Engine:
         # Do not recopy a candidate until verified and committed.
         held={p.casefold() for group in self.reconciliation['moves'] for p in group['new']}
         waiting={v['path'].casefold() for v in self.reconciliation['unresolved']}
+        case_changes={p.casefold() for g in self.reconciliation['moves'] if g.get('case_only') for p in g['new']}
         for e in self.entries:
-            if e.state in DONE: continue
             k=e.rel.casefold()
+            if k in case_changes:
+                e.state='Movimiento pendiente'; e.detail='Cambio de mayúsculas/minúsculas: revisión necesaria'; continue
+            if e.state in DONE: continue
             if k in held:
                 e.state='Movimiento pendiente'; e.detail='Coincidencia SHA-256 con un manifiesto de otra ruta; pendiente de verificar el destino y reconciliar'
             elif k in waiting and e.state in ('Pendiente','Esperando estabilidad'):
@@ -1034,7 +1037,9 @@ class Engine:
         if not d or d[0]!=str(self.source) or d[1]<=max(self.last_scan,self._merged_at): return False
         self._merged_at=d[1]
         known={e.rel.casefold():e for e in self.entries}
-        changed={k:e.sig for k,e in known.items()}!={k:e.sig for k,e in d[2].items()}
+        changed={k:(e.rel,e.sig) for k,e in known.items()}!={k:(e.rel,e.sig) for k,e in d[2].items()}
+        if any(k in known and known[k].rel!=e.rel for k,e in d[2].items()):
+            self._needs_reconciliation=True; return False
         if changed and (self.policy.bckignore or self.policy.respect_gitignore or self.policy.modified!='keep_both' or self.policy.deleted!='ask' or self.action_rows):
             self._needs_reconciliation=True; return False
         if changed and self.policy.detect_moves:
