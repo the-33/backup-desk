@@ -95,9 +95,9 @@ class ActionDelegate(NativeRowDelegate):
 
 
 class ConflictHeader(QHeaderView):
-    toggle_all=Signal()
+    toggle_all=Signal(bool)
     def __init__(self,parent=None):
-        super().__init__(Qt.Orientation.Horizontal,parent);self.check_state=Qt.CheckState.Unchecked;self._check_pressed=False
+        super().__init__(Qt.Orientation.Horizontal,parent);self.check_state=Qt.CheckState.Unchecked;self._check_pressed=False;self._check_target=False
         self.setSectionsClickable(True);self.setAccessibleName('Cabecera de conflictos; seleccionar todos junto a Nombre')
     def check_rect(self,rect):
         width=self.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth,None,self)
@@ -112,12 +112,13 @@ class ConflictHeader(QHeaderView):
     def hit(self,event):
         return not self.isSectionHidden(0) and self.check_rect(QRect(self.sectionViewportPosition(0),0,self.sectionSize(0),self.height())).contains(event.position().toPoint())
     def mousePressEvent(self,event):
-        if event.button()==Qt.MouseButton.LeftButton and self.hit(event):self._check_pressed=True;event.accept();return
+        if event.button()==Qt.MouseButton.LeftButton and self.hit(event):
+            self._check_pressed=True;self._check_target=self.check_state!=Qt.CheckState.Checked;event.accept();return
         super().mousePressEvent(event)
     def mouseReleaseEvent(self,event):
         if self._check_pressed:
             self._check_pressed=False
-            if self.hit(event):self.toggle_all.emit()
+            if self.hit(event):self.toggle_all.emit(self._check_target)
             event.accept();return
         super().mouseReleaseEvent(event)
 
@@ -169,10 +170,10 @@ class ConflictTree(QTreeWidget):
             item=self.currentItem()
             if item and item.data(COL_ACTION,CHOICES):self.editItem(item,COL_ACTION);return
         super().keyPressEvent(event)
-    def toggle_all(self):
-        selected=bool(self.items) and all(i.isSelected() for i in self.items.values())
+    def toggle_all(self, checked=None):
+        if checked is None:checked=not (bool(self.items) and all(i.isSelected() for i in self.items.values()))
         with QSignalBlocker(self):
-            for item in self.items.values():item.setSelected(not selected)
+            for item in self.items.values():item.setSelected(checked)
         self.sync_checks()
     def set_locked(self,locked):
         if self.locked==locked:return

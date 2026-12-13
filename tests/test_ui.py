@@ -500,8 +500,18 @@ def test_conflicts_header_select_all_including_collapsed_rows(app):
         QTest.mouseClick(header.viewport(),Qt.MouseButton.LeftButton,pos=pos)
         assert all(i.isSelected() for i in tree.items.values())
         assert header.check_state==Qt.CheckState.Checked
-        QTest.mouseClick(header.viewport(),Qt.MouseButton.LeftButton,pos=pos)
+        # Windows can deliver the press to QWindow before QWidget. The
+        # global guard must not clear the selection on that first delivery.
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        event=QMouseEvent(QEvent.Type.MouseButtonPress,QPointF(pos),QPointF(pos),Qt.MouseButton.LeftButton,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier)
+        tree._selection_guard.eventFilter(tree.windowHandle(),event)
+        assert header.check_state==Qt.CheckState.Checked
+        QTest.mousePress(header.viewport(),Qt.MouseButton.LeftButton,pos=pos)
+        assert header.check_state==Qt.CheckState.Checked
+        QTest.mouseRelease(header.viewport(),Qt.MouseButton.LeftButton,pos=pos)
         assert not tree.selectionModel().hasSelection()
+        assert header.check_state==Qt.CheckState.Unchecked
         tree.expandAll();tree.setCurrentItem(tree.items['F:A/deep/a.xml'],0)
         QTest.mouseClick(tree.viewport(),Qt.MouseButton.LeftButton,pos=QPoint(100,tree.viewport().height()-4))
         assert not tree.currentIndex().isValid() and not tree.selectionModel().hasSelection()

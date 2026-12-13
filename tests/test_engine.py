@@ -192,12 +192,13 @@ def test_existing_file_verification_distinct_from_partial(project):
     assert 'Verificando temporal NAS' not in phases and 'Copiando' not in phases
 
 
-def test_recent_snapshot_without_lock_is_historical(project,monkeypatch):
+def test_recent_snapshot_is_advisory_without_lock_probe(project,monkeypatch):
     src,_,p=project;put(src,'clip',b'abc');writer=new(p);ready(writer)
     s=read_json(writer.store.snapshot);s.update(host='PC-SAMPLE',phase='Verificando temporal NAS',time=time.time())
     eng.atomic_json(writer.store.snapshot,s);monkeypatch.setattr(Profile,'resolve',lambda self:None)
     events=[];new(p,events.append).cycle()
-    assert not events[-1]['remote_active'] and events[-1]['stale']
+    assert events[-1]['remote_active'] and not events[-1]['stale']
+    assert events[-1]['lock_observation'] is None and not events[-1]['lock_busy']
 
 
 def test_own_previous_session_is_not_remote(project):
@@ -492,6 +493,8 @@ def test_heartbeat_refreshes_slow_remote_scan(project,monkeypatch):
         assert d['remote_active'] and d['phase']=='Actividad remota: Escaneando'
         assert d['local_phase']=='Esperando disco' and d['scan_count']==47
         assert '47 archivos' in d['message']
+    # The observer cannot know the instant of release without probing.
+    eng.atomic_json(writer.store.activity,{**snap,'phase':'Al día','time':time.time()})
     reader.cycle(); assert not events[-1]['remote_active']
 
 
@@ -516,7 +519,7 @@ def test_diskless_observer_fresh_heartbeat_from_new_session(project,monkeypatch)
         assert d['complete']==1 and d['inventory_lagging'] and d['inventory_read_ok']
         assert d['inventory_time']<d['heartbeat_time']
     reader.observe_without_disk();d=events[-1]
-    assert not d['remote_active'] and d['remote_reported'] and 'sin confirmar' in d['phase']
+    assert d['remote_active'] and d['remote_reported'] and d['lock_observation'] is None
 
 
 def test_heartbeat_without_inventory_is_observable(project):
@@ -557,17 +560,21 @@ def test_interrupted_reconciliation_does_not_replace_previous_inventory(project)
     assert d['inventory_reconciling'] and d['inventory_time']==previous['inventory_time']
 
 
-def test_windows_telemetry_falls_back_to_previous_reader(tmp_path,monkeypatch):
+def test_windows_telemetry_fallback_preserves_share_delete(tmp_path,monkeypatch):
     from contextlib import contextmanager
     path=tmp_path/'status.json';eng.atomic_json(path,{'schema':1,'phase':'Copiando','time':123})
     monkeypatch.setattr(io,'WINDOWS',True)
-    def unsupported(*args):
-        raise OSError('SMB server rejects requested open flags')
+    def unsupported(*args):raise OSError(22,'SMB server rejects requested open flags')
+    @contextmanager
+    def share_all(path,access,share,disposition,flags,mode):
+        assert share==7 and access==0x80000000 and disposition==3
+        with path.open('rb') as f:yield f
     monkeypatch.setattr(io,'read_monitor_bytes',unsupported)
+    monkeypatch.setattr(io,'win_open',share_all)
     assert eng.read_telemetry(path)['phase']=='Copiando'
     assert eng.read_telemetry(tmp_path/'missing.json') is None
     path.write_text('{invalid',encoding='utf-8')
-    with pytest.raises(OSError,match='alternativa'):eng.read_telemetry(path)
+    with pytest.raises(ValueError):eng.read_telemetry(path)
 
 
 def test_remote_upgrade_writer_and_reader_live_metrics(project,monkeypatch):
@@ -673,7 +680,13 @@ def test_legacy_smb_lstat_failure_does_not_hide_remote_telemetry(project,monkeyp
     monkeypatch.setattr(io,'is_link',invalid_handle)
     monkeypatch.setattr(io,'telemetry_attributes',attributes)
     monkeypatch.setattr(io,'read_monitor_bytes',unsupported)
-    monkeypatch.setattr(io,'project_lock_held',lambda _:True)
+    @contextmanager
+    def share_all(path,access,share,disposition,flags,mode):
+        assert share==7
+        with path.open('rb') as f:yield f
+    monkeypatch.setattr(io,'win_open',share_all)
+    def no_lock(*_):pytest.fail('observer must not touch lock')
+    monkeypatch.setattr(io,'project_lock_held',no_lock)
     events=[];reader=eng.Engine(p,events.append,client_id='reader')
     reader.observe_without_disk();d=events[-1]
     assert d['remote_active'] and d['inventory_read_ok'] and not d['stale']
@@ -681,9 +694,8 @@ def test_legacy_smb_lstat_failure_does_not_hide_remote_telemetry(project,monkeyp
     assert d['heartbeat_time']==now-1 and d['estimated_seconds']==2
     assert set(attribute_checks)==set(native_errors)=={'status.json','activity.json'}
     with pytest.raises(OSError,match='Invalid handle'):io.check_components(writer.store.activity)
-    monkeypatch.setattr(io,'project_lock_held',lambda _:None)
     reader.observe_without_disk();d=events[-1]
-    assert d['remote_reported'] and not d['remote_active'] and 'Bloqueo SMB' in d['monitor_error']
+    assert d['remote_reported'] and d['remote_active'] and d['lock_observation'] is None
 
 
 def test_telemetry_attribute_fallback_refuses_reparse_and_unknown(tmp_path,monkeypatch):
@@ -731,9 +743,10 @@ def test_stale_remote_telemetry_with_lock_is_not_live(project):
     with io.project_lock(writer.store.meta/'lock'):
         reader.observe_without_disk();d=events[-1]
         assert d['remote_delayed'] and d['remote_reported'] and d['stale'] and not d['remote_active']
-        assert d['lock_observation'] is True and d['complete']==1 and 'sin actualizar' in d['phase']
+        assert d['lock_observation'] is None and d['complete']==1 and 'sin actualizar' in d['phase']
         eng.atomic_json(writer.store.activity,{**snap,'time':time.time()})
         reader.observe_without_disk();assert events[-1]['remote_active'] and not events[-1]['remote_delayed']
+    eng.atomic_json(writer.store.activity,{**snap,'phase':'Al día','time':time.time()})
     reader.observe_without_disk();assert not events[-1]['remote_active'] and not events[-1]['remote_delayed']
 
 
@@ -753,7 +766,7 @@ def test_failed_telemetry_keeps_last_remote_state_but_not_live(project,monkeypat
         assert d['remote_delayed'] and d['stale'] and not d['remote_active']
         assert d['current']['file']=='next.mov' and d['complete']==1
         assert not d['inventory_read_ok'] and 'SMB read interrupted' in d['monitor_error']
-    reader.observe_without_disk();assert not events[-1]['remote_delayed']
+    reader.observe_without_disk();assert events[-1]['remote_delayed'] and not events[-1]['remote_active']
 
 
 @pytest.mark.skipif(not io.WINDOWS,reason='native Win32 handles')
@@ -800,7 +813,7 @@ def test_local_storage_create_attach_and_volume_guard(project,monkeypatch):
     assert not (p.destination/'must-not-copy.mov').exists()
 
 
-def test_blocked_inventory_read_does_not_block_heartbeat_or_lock(project,monkeypatch):
+def test_blocked_inventory_read_does_not_block_heartbeat(project,monkeypatch):
     src,_,p=project; put(src,'clip',b'data'); writer=eng.Engine(p,lambda _:None,client_id='writer'); ready(writer)
     snap=read_json(writer.store.snapshot)
     snap.update(phase='Copiando',host='PC-WRITER',time=time.time(),current={'file':'next.mov','bytes':10,'total':100,'speed':5,'phase':'Copiando'})
@@ -819,7 +832,7 @@ def test_blocked_inventory_read_does_not_block_heartbeat_or_lock(project,monkeyp
                 reader.observe_without_disk()
                 if entered.is_set() and events[-1]['remote_active']: break
                 time.sleep(.01)
-            else: pytest.fail('Heartbeat and lock were blocked by the inventory')
+            else: pytest.fail('Heartbeat was blocked by the inventory')
             assert not events[-1]['inventory_read_ok'] and events[-1]['current']['bytes']==10
             for _ in range(10): reader.observe_without_disk()
             assert len(calls)==1
@@ -909,15 +922,16 @@ def test_lock_check_failure_is_permanent_for_that_lease(monkeypatch,tmp_path):
     with io.project_lock(path) as f: eng.Lease(f).check(force=True)
 
 
-def test_stale_terminal_inventory_with_occupied_lock_never_reports_waiting_disk(project):
+def test_stale_terminal_inventory_does_not_probe_occupied_lock(project):
     src,_,p=project;put(src,'clip',b'data');writer=new(p);ready(writer)
     status=read_json(writer.store.snapshot);status.update(time=time.time()-100,phase='Al día')
     eng.atomic_json(writer.store.snapshot,status);writer.store.activity.unlink(missing_ok=True)
     events=[];reader=eng.Engine(p,events.append,client_id='reader')
     with io.project_lock(writer.store.meta/'lock'):
         reader.observe_without_disk()
-        assert events[-1]['phase']=='Esperando bloqueo de la NAS'
-        assert events[-1]['lock_busy'] and not events[-1]['remote_active']
+        assert events[-1]['phase']=='Esperando disco'
+        assert not events[-1]['lock_busy'] and not events[-1]['remote_active']
+        assert events[-1]['lock_observation'] is None
 
 
 def test_old_remote_state_is_historical_if_lock_probe_is_unavailable(project,monkeypatch):
@@ -926,7 +940,7 @@ def test_old_remote_state_is_historical_if_lock_probe_is_unavailable(project,mon
     eng.atomic_json(writer.store.activity,status);eng.atomic_json(writer.store.snapshot,status)
     monkeypatch.setattr(io,'project_lock_held',lambda _:None)
     events=[];reader=eng.Engine(p,events.append,client_id='reader');reader.observe_without_disk()
-    assert events[-1]['phase']=='Actividad remota sin confirmar: Copiando'
+    assert events[-1]['phase']=='Actividad remota sin actualizar: Copiando'
     assert events[-1]['stale'] and not events[-1]['remote_active']
     assert events[-1]['current']['bytes']==10
 
@@ -1567,3 +1581,126 @@ def test_transient_marker_read_does_not_initialize_missing_marker(project,monkey
     monkeypatch.setattr(eng,'read_json',ambiguous);w.cycle()
     assert len(attempts)==2 and marker.read_bytes()==saved
     assert w.phase=='Esperando / error'
+
+
+# 1.5.2: an observer is never a contender for the project lock.
+def test_observer_reads_old_complete_inventory_while_writer_heartbeats(project,monkeypatch):
+    src,_,p=project; f=put(src,'old.xml',b'abc');w=new(p);ready(w);f.unlink();w.cycle()
+    snap=read_json(w.store.snapshot); snap['time']=time.time()-120;snap['inventory_time']=snap['time']
+    eng.atomic_json(w.store.snapshot,snap)
+    eng.atomic_json(w.store.activity,{**snap,'host':'writer','client_id':'writer','phase':'Copiando','time':time.time()})
+    # Match the inventory's owner/session while keeping the heartbeat much newer.
+    snap.update(host='writer',client_id='writer');eng.atomic_json(w.store.snapshot,snap)
+    def forbid(*_):pytest.fail('observer must not open the project lock')
+    monkeypatch.setattr(io,'project_lock_held',forbid)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader')
+    with io.project_lock(w.store.meta/'lock'):
+        monkeypatch.setattr(io,'project_lock',forbid)
+        reader.observe_without_disk();d=events[-1]
+        assert d['remote_active'] and d['inventory_read_ok'] and not d['inventory_lagging']
+        assert d['source_inventory_complete'] and d['conflicts']==1
+        assert d['conflict_rows'][0]['rel']=='old.xml' and d['lock_observation'] is None
+
+
+def test_slow_marker_does_not_gate_bound_inventory_or_heartbeat(project,monkeypatch):
+    src,_,p=project; f=put(src,'old.xml',b'abc');w=new(p);ready(w);f.unlink();w.cycle()
+    snap=read_json(w.store.snapshot);snap.update(host='writer',client_id='writer')
+    eng.atomic_json(w.store.snapshot,snap)
+    eng.atomic_json(w.store.activity,{**snap,'phase':'Copiando','time':time.time()})
+    entered=threading.Event();release=threading.Event();original=eng.read_telemetry
+    def read(path):
+        if path.name=='project.json':entered.set();assert release.wait(10)
+        return original(path)
+    monkeypatch.setattr(eng,'read_telemetry',read)
+    def forbid(*_):pytest.fail('observer must not probe the writer lock')
+    monkeypatch.setattr(io,'project_lock_held',forbid)
+    events=[];reader=eng.Engine(p,events.append,client_id='reader');reader._running=True
+    try:
+        until=time.monotonic()+5
+        while time.monotonic()<until:
+            reader.observe_without_disk()
+            if entered.is_set() and events[-1].get('inventory_read_ok') and events[-1].get('remote_active'):break
+            time.sleep(.02)
+        else:pytest.fail('Slow identity read gated inventory or activity')
+        assert events[-1]['conflicts']==1 and not events[-1]['inventory_lagging']
+        assert events[-1]['monitor_reads']['marker']['pending']
+    finally:release.set()
+
+
+def test_observer_rejects_inventory_with_wrong_identity(project):
+    src,_,p=project;f=put(src,'old.xml',b'abc');w=new(p);ready(w);f.unlink();w.cycle()
+    snap=read_json(w.store.snapshot);snap['identity']={**p.identity,'volume_id':'different'}
+    eng.atomic_json(w.store.snapshot,snap)
+    events=[];reader=eng.Engine(p,events.append);reader.observe_without_disk()
+    assert not events[-1]['inventory_read_ok'] and not events[-1]['conflict_rows']
+
+
+def test_observer_preserves_inventory_during_slow_namespace_and_marker(project,monkeypatch):
+    src,_,p=project;f=put(src,'old.xml',b'abc');w=new(p);ready(w);f.unlink();w.cycle()
+    events=[];reader=eng.Engine(p,events.append);reader.observe_without_disk()
+    original=reader._observe
+    def observe(kind,path,read,interval=2.,max_age=10.):
+        if kind in ('namespace','marker'):return eng.Observation(error='SMB read pending',pending=True)
+        return original(kind,path,read,interval,max_age)
+    monkeypatch.setattr(reader,'_observe',observe)
+    reader.observe_without_disk();assert events[-1]['inventory_read_ok'] and events[-1]['conflicts']==1
+    assert not events[-1]['inventory_lagging']
+
+
+def test_catalog_transient_descriptor_failure_retries_under_lease(project,monkeypatch):
+    import errno
+    src,_,p=project;put(src,'a',b'abc');w=new(p);ready(w)
+    original=eng.read_json;path=w.store.record_path('a');attempts=[]
+    def flaky(name,*args,**kw):
+        if name==path and not attempts:attempts.append(name);raise OSError(errno.EINVAL,'invalid descriptor')
+        return original(name,*args,**kw)
+    monkeypatch.setattr(eng,'read_json',flaky);w.cycle()
+    assert attempts and w.last_snapshot['source_inventory_complete'] and w.store.get('a')['sha256']==hashlib.sha256(b'abc').hexdigest()
+
+
+def test_catalog_missing_after_transient_read_aborts_without_publication(project,monkeypatch):
+    import errno
+    src,_,p=project;put(src,'a',b'abc');w=new(p);ready(w)
+    original=eng.read_json;path=w.store.record_path('a');before=w.store.snapshot.read_bytes();attempts=[]
+    def flaky(name,*args,**kw):
+        if name==path:
+            attempts.append(name)
+            if len(attempts)==1:raise OSError(errno.EBADF,'invalid descriptor')
+            return None
+        return original(name,*args,**kw)
+    monkeypatch.setattr(eng,'read_json',flaky);w.cycle()
+    assert len(attempts)==2 and w.store.snapshot.read_bytes()==before
+    assert (p.destination/'a').read_bytes()==b'abc'
+
+
+def test_observer_request_monitor_uses_shareable_reads(project,monkeypatch):
+    from backup_desk import requests
+    src,_,p=project;f=put(src,'a.xml',b'abc');w=new(p);ready(w);f.unlink();w.cycle()
+    row=w.last_snapshot['conflict_rows'][0]
+    ident=requests.enqueue(p,'decisions',[{**row,'action':'delete'}],row['revision'])
+    def forbid(*_):pytest.fail('Observer must not hold stable_reader on inbox entry')
+    monkeypatch.setattr(io,'stable_reader',forbid)
+    active=requests.monitor(p,[ident])['active']
+    assert active[0]['id']==ident and active[0]['stage']=='queued'
+
+
+def test_manual_conflict_idle_does_not_rescan_every_poll_and_wakes_on_request(project):
+    from backup_desk import requests
+    src,_,p=project;f=put(src,'a.xml',b'abc');w=new(p);ready(w);f.unlink();w.cycle()
+    assert w.phase=='Conflictos pendientes';start=w.last_scan
+    worker=threading.Thread(target=w.run,daemon=True);worker.start()
+    try:
+        until=time.monotonic()+10
+        while time.monotonic()<until and not (w.last_scan>start and w.phase=='Conflictos pendientes'):time.sleep(.03)
+        assert w.phase=='Conflictos pendientes' and w.last_scan>start
+        settled=w.last_scan;time.sleep(3.2);assert w.last_scan==settled
+        row=w.last_snapshot['conflict_rows'][0]
+        ident=requests.enqueue(p,'decisions',[{**row,'action':'keep'}],row['revision'])
+        until=time.monotonic()+12
+        while time.monotonic()<until:
+            receipt=requests.result_for(p,ident)
+            if receipt and receipt.get('stage')=='reconciled' and not requests.pending(w.store):break
+            time.sleep(.05)
+        else:pytest.fail('Manual conflict idle did not wake on request')
+        assert not w.last_snapshot['conflict_rows'] and (p.destination/'a.xml').exists()
+    finally:w.stop.set();w.wake_reconciliation.set();w.wake_discovery.set();worker.join(5)

@@ -2,8 +2,8 @@
 import weakref
 from shiboken6 import isValid
 from PySide6.QtCore import Qt, QObject, QEvent
-from PySide6.QtGui import QColor, QPalette, QPen, QBrush
-from PySide6.QtWidgets import QApplication,QWidget,QAbstractItemView,QTreeWidget,QStyledItemDelegate,QStyleOptionViewItem,QStyle
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication,QWidget,QAbstractItemView,QTreeWidget,QStyledItemDelegate,QStyleOptionViewItem,QStyleOptionFocusRect,QStyle
 
 def blend_color(a,b,weight):
     """Blend RGB colours without transparency, so contrast is predictable."""
@@ -61,6 +61,9 @@ class TableSelectionGuard(QObject):
         viewport=view.viewport()
         if viewport is None or not isValid(viewport) or view.selectionModel() is None:return False
         if kind in (QEvent.Type.MouseButtonPress,QEvent.Type.NonClientAreaMouseButtonPress):
+            # Native QWindow delivery precedes the QWidget delivery on Windows.
+            # Clearing here would erase the header selection before its click.
+            if kind==QEvent.Type.MouseButtonPress and not isinstance(watched,QWidget):return False
             inside=(kind==QEvent.Type.MouseButtonPress and watched == view.viewport() and view.indexAt(event.position().toPoint()).isValid())
             # Blank space clears both active selection and the last-current marker.
             if watched == viewport and not inside:
@@ -100,15 +103,18 @@ class NativeRowDelegate(QStyledItemDelegate):
             cell.palette=pal;cell.state |= QStyle.StateFlag.State_Selected
             cell.state &= ~QStyle.StateFlag.State_HasFocus
         elif current:
-            base=cell.palette.color(QPalette.ColorRole.AlternateBase if cell.features & QStyleOptionViewItem.ViewItemFeature.Alternate else QPalette.ColorRole.Base)
-            cell.backgroundBrush=QBrush(blend_color(base,cell.palette.color(QPalette.ColorRole.Highlight),.16))
             cell.state &= ~QStyle.StateFlag.State_HasFocus
         return cell
     def paint_reference(self,painter,option,index):
         view=self.parent()
         if isinstance(view,QAbstractItemView) and view.currentIndex()==index and not (option.state & QStyle.StateFlag.State_Selected):
-            painter.save(); painter.setPen(QPen(blend_color(option.palette.color(QPalette.ColorRole.Base),option.palette.color(QPalette.ColorRole.Highlight),.62)))
-            painter.drawRect(option.rect.adjusted(0,0,-1,-1));painter.restore()
+            # Let the active Qt style paint its focus treatment (Fusion uses
+            # its own translucent accent/gradient); no hand-drawn flat frame.
+            focus=QStyleOptionFocusRect();focus.rect=option.rect.adjusted(0,0,-1,-1)
+            focus.palette=option.palette;focus.state=option.state | QStyle.StateFlag.State_KeyboardFocusChange | QStyle.StateFlag.State_HasFocus | QStyle.StateFlag.State_Item
+            focus.backgroundColor=option.palette.color(QPalette.ColorRole.Base)
+            style=option.widget.style() if option.widget else QApplication.style()
+            style.drawPrimitive(QStyle.PrimitiveElement.PE_FrameFocusRect,focus,painter,option.widget)
     def paint(self,painter,option,index):
         cell=self.cell_option(option,index)
         style=option.widget.style() if option.widget else QApplication.style()
@@ -121,5 +127,3 @@ class NativeRowDelegate(QStyledItemDelegate):
             height=28 if not parent.isValid() else 24 if not parent.parent().isValid() else 20
             hint.setHeight(max(hint.height(),height))
         return hint
-
-

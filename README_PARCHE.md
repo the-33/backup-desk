@@ -1,22 +1,22 @@
-# Backup Desk 1.5.1 — Parche de validación
+# Backup Desk 1.5.2 — Observadores independientes
 
-Base: 1.5.0, commit validado `3c49a1d`. ZIP incremental con raíz directa. No hay nuevas dependencias.
+Base: 1.5.1, commit `d4e90f0`. ZIP incremental con raíz directa. Sin nuevas dependencias.
 
-## Cambios
+## Arquitectura
 
-- Peticiones compartidas: encolada → registrada → reconciliada → inventario publicado. El acuse inicial no desbloquea acciones. El escritor conserva el archivo de solicitud hasta publicar una confirmación reconciliada. Un fallo en la publicación conserva la solicitud para recuperar la confirmación.
-- Un único envío compartido pendiente por perfil. La cola se consulta durante reposo y entre archivos, sin interrumpir una transferencia en curso. El estado de la bandeja se consulta fuera del hilo Qt con un único trabajo por perfil.
-- Política solicitada visible en solo lectura en ambos equipos hasta confirmación. Acciones solicitadas visibles y deshabilitadas con estados explícitos. Las solicitudes se revalidan con origen, revisión de política y manifiesto; no son autorizaciones directas de borrado.
-- Estilo de selección compartido, marcador inactivo con borde y tinte, clic en espacio vacío borra selección e índice actual. Cabecera de conflictos con casilla de seleccionar todo, incluso ramas contraídas; expansión/contracción global también en Carpetas.
-- Inventario remoto con intervalo de consulta de 2 s (si no hay una consulta en curso). Lectura transitoria de project.json: hasta 3 intentos con descriptor nuevo y comprobaciones de identidad y lease. No se suprimen errores persistentes ni se cambia SMB.
+- El observador no consulta ni adquiere el bloqueo global del escritor. El bloqueo sigue siendo obligatorio para modificar datos, catálogo, políticas y ejecutar decisiones. La telemetría anuncia actividad, no demuestra propiedad del bloqueo.
+- `status.json` y `activity.json` se publican atómicamente mediante temporales distintos. Los lectores Windows permiten compartir lectura, escritura y borrado también en la ruta de compatibilidad. Si una operación falla se conserva el último inventario válido; no se leen temporales ni se autoriza ninguna acción destructiva a partir de telemetría.
+- Los estados nuevos llevan identidad del proyecto. Las lecturas de identidad, inventario y actividad son independientes. Una lectura reciente de inventario completo no se invalida solo por edad respecto al heartbeat; una publicación explícitamente pendiente o una lectura fallida sí impide editar hasta confirmar el estado. Los estados antiguos sin identidad todavía necesitan el marcador. No mezclar versiones de prueba.
+- La bandeja de solicitudes utiliza lecturas compartibles y su bloqueo corto independiente solo al enviar. Las acciones conservan la protección previa de revisión, token, manifiesto, origen y lease real.
+- Consultas de estado cada 2 s en condiciones normales, identidad y directorio cada 30 s, bandeja de UI cada 5 s sin solicitudes / 2 s con solicitudes. Un único I/O pendiente por canal y enfriamiento acotado tras consultas lentas/fallidas. Escaneo periódico de un escritor en reposo a 60 s, descubrimiento local cada 5 s, consulta de solicitudes independiente cada 2 s. Conflictos pendientes no fuerzan escaneos completos cada 2 s.
+- Reintentos acotados del catálogo por EINVAL/EBADF con comprobación del lease antes de volver a leer. Una lectura ambigua no se convierte en ausencia de manifiesto. El cierre y la reanudación conservan las garantías anteriores.
+- Cabecera de selección: objetivo capturado al pulsar, aplicado una vez al soltar. Se evita la doble entrega QWindow/QWidget. El indicador de última celda reutiliza la primitiva de foco de Qt; el aspecto final depende del estilo activo.
 
-## Aplicar
-
-Cerrar las dos instancias aisladas 1.5.0 antes de probar 1.5.1. No mezclar escritores/observadores de los dos candidatos en el mismo respaldo. No publicar el borrador v1.5.0 ni usar aún el candidato contra La Espiral.
+## Aplicar y validar
 
 ```powershell
 Set-Location C:\Projects\BackupDesk
-Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.5.1.zip" -DestinationPath . -Force
+Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.5.2.zip" -DestinationPath . -Force
 .\.venv\Scripts\python.exe -X faulthandler -m pytest -q
 if ($LASTEXITCODE -ne 0) { throw "Pytest ha fallado: $LASTEXITCODE" }
 ```
@@ -26,20 +26,16 @@ git status --short
 git diff --check
 git add -A
 git diff --cached --stat
-git commit -m "fix: coordinate shared requests and unify table interaction"
+git commit -m "fix: decouple observers from writer locking and reconcile requests independently"
 git push origin main
 gh run watch --exit-status
 ```
 
-## Aceptación antes de publicar
+## Aceptación
 
-1. Reutilizar el perfil sintético NAS, con ambas instancias actualizadas al mismo candidato y políticas Preguntar. Crear dos archivos nuevos, verificar las copias y eliminarlos del origen.
-2. Enviar desde PC2 eliminar uno y conservar otro. Observar desde ambos equipos: acción seleccionada, estado de envío/revalidación, combos y botones bloqueados hasta confirmar inventario. Verificar los resultados físicos y que desaparezcan las filas resueltas en ambos.
-3. Con escritor al día y sin cambios en el origen, editar políticas desde PC2. Comprobar que ambos muestran los valores solicitados en solo lectura y que el escritor inicia reconciliación sin esperar el ciclo completo. Repetir desde PC1.
-4. Probar casilla cabecera, selección Ctrl/Shift, desplegables colectivos y ramas contraídas; clic fuera conserva solo marcador de la celda anterior, clic en hueco de la tabla borra todo. Expandir/contraer en Carpetas y Conflictos.
-5. Comprobar comportamiento ante una espera o interrupción usando solo material sintético. No forzar desbloqueo, no borrar metadatos. No se garantiza latencia fija ante una llamada SMB bloqueada.
-6. Revisar CI Windows/Qt, auditar nuevo borrador v1.5.1 y completar aceptación antes de publicación. El tag v1.5.0 se conserva sin publicar.
-
-## Límites
-
-El protocolo de archivo y verificación no cambia; no se ha probado físicamente la NAS ni ejecutado Qt en el entorno de preparación. El reintento de lectura trata el síntoma EINVAL/EBADF, no demuestra que la causa subyacente del servidor SMB esté corregida. Se mantiene la protección frente a movimientos ambiguos e historiales sin hashes suficientes.
+- Cerrar ambas instancias de prueba anteriores antes de usar el mismo candidato, mantener la configuración aislada y el respaldo sintético. No publicar los borradores 1.5.0/1.5.1 ni utilizar material real.
+- Con PC1 copiando un archivo sintético, abrir PC2 y observar progreso/conflictos. Confirmar que no hay consultas al lock desde PC2, ni pérdida del estado al cambiar de heartbeat. Comparar registros con PC2 cerrado y abierto.
+- Resolver los dos conflictos existentes desde PC2, conservar uno y eliminar el otro. Confirmar el bloqueo de acciones pendientes y la desaparición sincronizada tras publicación. Probar también cambios de políticas en ambos equipos.
+- Verificar selección de cabecera con ramas contraídas, foco residual, clic en espacio vacío y coherencia de estilo; Qt/Windows requiere aceptación visual real.
+- Verificar desconexiones únicamente con material sintético; no borrar el archivo lock, no forzar desbloqueo. No se garantiza que una NAS o una llamada SMB bloqueada respondan en un plazo fijo. El parche no modifica la infraestructura ni demuestra que Samba esté libre de errores.
+- Tras CI Windows, generar el borrador 1.5.2, auditar artefactos y validar antes de publicar.

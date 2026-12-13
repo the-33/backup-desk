@@ -17,11 +17,11 @@ MAX_REQUEST_BYTES=64*1024*1024
 
 
 def current_policy(profile):
-    from .engine import Store
+    from .engine import Store, read_telemetry
     profile.check_destination(); store=Store(profile.destination); store.refresh_meta()
     if not store.dest.parent.is_dir(): raise OSError('El almacenamiento no está disponible')
     marker_path=store.meta/'project.json'; io.check_components(marker_path)
-    marker=read_json(marker_path)
+    marker=read_telemetry(marker_path)
     if marker is None: return Policy(), 'legacy', False
     return load_policy(store.meta,marker,profile.identity), policy_revision(marker), True
 
@@ -62,10 +62,10 @@ def _decision_rows(rows):
 
 
 def _enqueue(profile, kind, payload, expected_revision):
-    from .engine import Store, ensure_dir
+    from .engine import Store, ensure_dir, read_telemetry
     profile.check_destination(); store=Store(profile.destination); store.refresh_meta()
     marker_path=store.meta/'project.json'; io.check_components(marker_path)
-    marker=read_json(marker_path)
+    marker=read_telemetry(marker_path)
     policy=load_policy(store.meta,marker,profile.identity)
     if policy_revision(marker)!=expected_revision: raise ValueError('La política ha cambiado. Vuelve a abrir la configuración o actualiza el inventario.')
     if kind=='policy':
@@ -164,18 +164,22 @@ def consume(engine):
 
 
 def result_for(profile,ident):
-    from .engine import Store
+    from .engine import Store, read_telemetry
     if not isinstance(ident,str) or len(ident)!=32 or any(c not in '0123456789abcdef' for c in ident): raise ValueError('Identificador no válido')
     profile.check_destination(); store=Store(profile.destination); store.refresh_meta()
     marker_path=store.meta/'project.json'; io.check_components(marker_path)
-    marker=read_json(marker_path); load_policy(store.meta,marker,profile.identity)
-    path=store.meta/'requests'/'results'/(ident+'.json'); io.check_components(path)
-    return read_json(path)
+    marker=read_telemetry(marker_path); load_policy(store.meta,marker,profile.identity)
+    path=store.meta/'requests'/'results'/(ident+'.json')
+    return read_telemetry(path)
 
 
-def read_request(path):
-    io.check_components(path)
-    with io.stable_reader(path) as f: raw=f.read(MAX_REQUEST_BYTES+1)
+def read_request(path, *, observer=False):
+    if observer:
+        io.check_telemetry_components(path)
+        raw=io.read_shared_bytes(path,MAX_REQUEST_BYTES+1)
+    else:
+        io.check_components(path)
+        with io.stable_reader(path) as f: raw=f.read(MAX_REQUEST_BYTES+1)
     if len(raw)>MAX_REQUEST_BYTES: raise ValueError('Solicitud demasiado grande')
     req=json.loads(raw)
     if not isinstance(req,dict) or req.get('schema')!=1 or req.get('id')!=path.stem:
@@ -187,11 +191,12 @@ def active_requests(store, identity, paths=None):
     """Read immutable requests; absence is only authoritative on a successful read."""
     result=[]
     for path in pending(store) if paths is None else paths:
-        try: req=read_request(path)
+        try: req=read_request(path,observer=True)
         except FileNotFoundError: continue # completed between list and open
         if req.get('identity')!=identity: raise ValueError('Solicitud de otro respaldo')
-        receipt=store.meta/'requests'/'results'/path.name; io.check_components(receipt)
-        ack=read_json(receipt,{})
+        receipt=store.meta/'requests'/'results'/path.name
+        from .engine import read_telemetry
+        ack=read_telemetry(receipt) or {}
         result.append({'id':req['id'],'kind':req.get('kind'),'payload':req.get('payload'),
                        'revision':req.get('revision'),'stage':ack.get('stage','registered' if ack else 'queued'),
                        'message':ack.get('message','Solicitud enviada; esperando al escritor')})
@@ -199,20 +204,20 @@ def active_requests(store, identity, paths=None):
 
 
 def monitor(profile, ids=()):
-    from .engine import Store
+    from .engine import Store, read_telemetry
     profile.check_destination(); store=Store(profile.destination); store.refresh_meta()
     paths=pending(store)
     if not paths and not ids:return {'active':[], 'receipts':{}}
-    marker_path=store.meta/'project.json'; io.check_components(marker_path)
-    marker=read_json(marker_path)
+    marker_path=store.meta/'project.json'
+    marker=read_telemetry(marker_path)
     if not identity_matches(profile.identity,marker):raise ValueError('Identidad del respaldo sin confirmar')
     revision=policy_revision(marker)
     active=active_requests(store,profile.identity,paths)
     receipts={}
     for ident in ids:
         if not isinstance(ident,str) or len(ident)!=32 or any(c not in '0123456789abcdef' for c in ident): continue
-        path=store.meta/'requests'/'results'/(ident+'.json'); io.check_components(path)
-        receipt=read_json(path)
+        path=store.meta/'requests'/'results'/(ident+'.json')
+        receipt=read_telemetry(path)
         if receipt is not None: receipts[ident]=receipt
     return {'active':active,'receipts':receipts,'revision':revision}
 
@@ -310,4 +315,3 @@ def overlay_conflicts(rows, requests):
             item.update(action='pending' if action=='ask' else action,state='policy_pending',_request_overlay=True)
         result.append(item)
     return result
-

@@ -150,7 +150,7 @@ class Worker:
             if not rates: return
             value={'rates':rates,'estimated_seconds':d.get('estimated_seconds'),'estimated_missing':d.get('estimated_missing',[])}
             now=time.monotonic()
-            if value!=previous and (now-last_saved>=5 or d.get('phase') in ('Al día','Interrumpido','Pausado')):
+            if value!=previous and (now-last_saved>=5 or d.get('phase') in ('Al día','Conflictos pendientes','Interrumpido','Pausado')):
                 last_saved=now
                 try: atomic_json(stats_path,value); previous=value
                 except OSError: logging.warning('No se pudieron guardar estadísticas locales',exc_info=True)
@@ -543,7 +543,7 @@ class MainWindow(QMainWindow):
         errors_count=sum(profile_status(display_snapshot(self.snapshots.get(x.id,{}),time.monotonic()),not x.automatic)=='error' for x in self.profiles)
         extra=f'{len(self.profiles)} perfiles · {active_count} activos · {errors_count} con avisos. Acciones sobre el perfil mostrado.' if len(self.profiles)>1 else ''
         if d.get('conflicts') or d.get('errors') or d.get('states',{}).get('Error',0):extra=('Hay avisos o conflictos en este respaldo. '+extra).strip()
-        if d.get('remote_active') or d.get('remote_reported'):extra=('Equipo remoto: '+str(d.get('host','—'))+(' · Pausa solo local. ' if d.get('remote_active') else ' · Actividad anunciada sin confirmar. ')+extra).strip()
+        if d.get('remote_active') or d.get('remote_reported'):extra=('Equipo remoto: '+str(d.get('host','—'))+(' · Pausa solo local. ' if d.get('remote_active') else ' · Última actividad anunciada. ')+extra).strip()
         self.tray_extra.setText(extra);self.tray_extra.setVisible(bool(extra))
         if p:
             w=self.workers.get(p.id);paused=not p.automatic or bool(w and (w.paused.is_set() or w.stop.is_set()))
@@ -886,7 +886,7 @@ class MainWindow(QMainWindow):
             ids=set(known)
             if pid in self.pending_requests:ids.add(self.pending_requests[pid][0])
             ids=tuple(sorted(ids));slot=self.request_slots.setdefault(pid,PollSlot())
-            obs=slot.poll((str(p.destination),p.identity,ids),lambda p=p,ids=ids:project_requests.monitor(p,ids),1 if ids else 3,10)
+            obs=slot.poll((str(p.destination),p.identity,ids),lambda p=p,ids=ids:project_requests.monitor(p,ids),2 if ids else 5,15)
             if not isinstance(obs.value,dict) or obs.error:
                 if obs.error:
                     changed|=self.request_health.get(pid) is not False;self.request_health[pid]=False
@@ -944,6 +944,7 @@ class MainWindow(QMainWindow):
             note={'read_policy':'Consultando configuración…','save_policy':'Enviando configuración…','decisions':'Enviando decisiones…','create':'Creando respaldo…'}.get(self.command_context[0],note)
         elif self.request_health.get(self.current_id) is False:note='No se ha podido confirmar la bandeja compartida; reintentando. Acciones bloqueadas.'
         elif tree.locked and not note:note='Inventario en reconciliación o sin confirmar; decisiones temporalmente deshabilitadas.'
+        elif self.snapshots.get(self.current_id,{}).get('shared') and not note:note='Inventario compartido leído · las decisiones se revalidarán en el escritor.'
         self.conflict_note.setText((note if busy and note else f'{pending} decisiones preparadas'+(' · '+note if note else '')))
         self.project_status.setText(('● '+note) if busy and note else '')
         self.project_status.setVisible(bool(busy and note))
@@ -1057,12 +1058,12 @@ class MainWindow(QMainWindow):
             self.current.setText('<b>Último archivo registrado:</b> '+escape(str(current.get('file','')))+' (sin actividad confirmada)' if current else 'Sin transferencia activa');self.file_bar.setValue(0);self.file_bar.setFormat('—')
         self.render_tray()
         self.refresh_conflict_controls()
-        self.states.setText('  ·  '.join(f'{k}: {v}' for k,v in sorted(d.get('states',{}).items())));self.footer.setText(f"{'NAS · actividad reciente de otro equipo' if d.get('remote_active') else 'NAS · actividad anunciada sin confirmar' if d.get('remote_reported') else 'NAS · último estado registrado' if d.get('shared') and d.get('nas_online') else 'Sin actualización actual' if d.get('stale') else 'Estado local'} · Equipo: {d.get('host','—')} · Último escaneo: {dt(d.get('scan_time'))} · Inventario: {dt(d.get('inventory_time',d.get('time')))} · Heartbeat: {dt(d.get('heartbeat_time'))} · Conflictos: {d.get('conflicts',0)}")
+        self.states.setText('  ·  '.join(f'{k}: {v}' for k,v in sorted(d.get('states',{}).items())));self.footer.setText(f"{'NAS · actividad anunciada reciente de otro equipo' if d.get('remote_active') else 'NAS · actividad anunciada sin confirmar' if d.get('remote_reported') else 'NAS · último estado registrado' if d.get('shared') and d.get('nas_online') else 'Sin actualización actual' if d.get('stale') else 'Estado local'} · Equipo: {d.get('host','—')} · Último escaneo: {dt(d.get('scan_time'))} · Inventario: {dt(d.get('inventory_time',d.get('time')))} · Heartbeat: {dt(d.get('heartbeat_time'))} · Conflictos: {d.get('conflicts',0)}")
         diagnostics=[]
         for channel,info in d.get('monitor_reads',{}).items():
             age=info.get('age'); ok_age=info.get('last_ok_age'); elapsed=info.get('duration',0)
             diagnostics.append(f"{channel}: {'pendiente' if info.get('pending') else 'OK' if info.get('ok') else 'sin confirmar'} · última consulta {f'{age:.1f} s atrás' if age is not None else '—'} · último éxito {f'{ok_age:.1f} s atrás' if ok_age is not None else '—'} · duración {elapsed:.2f} s")
-        self.footer.setToolTip(f"Bloqueo: {d.get('lock_observation')} · Inventario leído: {d.get('inventory_read_ok')} · Retraso: {bool(d.get('inventory_lagging'))} · {d.get('monitor_error','')}"+('\n'+'\n'.join(diagnostics) if diagnostics else ''))
+        self.footer.setToolTip(f"Bloqueo de escritura (solo intento real): {d.get('lock_observation')} · Inventario leído: {d.get('inventory_read_ok')} · Retraso: {bool(d.get('inventory_lagging'))} · {d.get('monitor_error','')}"+('\n'+'\n'.join(diagnostics) if diagnostics else ''))
         if force or time.monotonic()-self.last_table>1:
             self.last_table=time.monotonic();self.render_groups(d)
             if self.tabs.currentIndex()==1:self.render_files()
@@ -1090,9 +1091,10 @@ class MainWindow(QMainWindow):
     def render_errors(self):
         d=self.snapshots.get(self.current_id,{})
         historical=(not bool(d.get('source_inventory_complete')) or bool(d.get('inventory_reconciling')) or
-                    bool(d.get('shared') and (not d.get('inventory_read_ok') or d.get('remote_reported') and d.get('inventory_lagging'))) or d.get('nas_online') is False)
+                    bool(d.get('shared') and (not d.get('inventory_read_ok') or d.get('inventory_lagging'))) or
+                    bool(d.get('stale') and not d.get('shared')) or d.get('nas_online') is False)
         rows=conflict_rows(d)
-        if historical and self.conflict_tree.profile==self.current_id and not rows:
+        if historical and not d.get('identity_mismatch') and self.conflict_tree.profile==self.current_id and not rows:
             rows=list(self.conflict_tree.rows.values())
         active=self.active_project_requests(self.current_id)
         if self.command_context and self.command_context[1].id==self.current_id and self.command_context[0]=='decisions':
@@ -1105,7 +1107,7 @@ class MainWindow(QMainWindow):
         self.conflict_tree.set_locked(locked)
         self.refresh_conflict_controls()
         err=d.get('errors',[])+[f"{r['rel']}: {r['detail']}" for r in d.get('rows',[]) if r.get('state') in ('Error','Conflicto respaldado')]
-        content='\n'.join(err) or 'Sin avisos en el último escaneo.'
+        content='\n'.join(err) or ('No se ha podido confirmar el último inventario; los avisos pueden estar atrasados.' if historical else 'Sin avisos en el último escaneo.')
         if self.errors.toPlainText()!=content:self.errors.setPlainText(content)
     def refresh_tab(self,idx):
         if idx==1:self.render_files()

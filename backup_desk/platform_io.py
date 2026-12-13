@@ -6,6 +6,7 @@ import os
 import stat
 import hashlib
 import struct
+import time
 from pathlib import Path
 
 LOG=logging.getLogger(__name__)
@@ -102,18 +103,39 @@ def monitor_handle(path: Path):
         if not K.CloseHandle(h): raise C.WinError(C.get_last_error())
 
 
-def read_monitor_bytes(path: Path):
+def read_monitor_bytes(path: Path, limit=None):
     """Read the replaceable status file using ReadFile on its native handle."""
     with monitor_handle(path) as h:
-        buf=C.create_string_buffer(256*1024); n=W.DWORD(); chunks=[]
+        buf=C.create_string_buffer(256*1024); n=W.DWORD(); chunks=[]; total=0
         while True:
-            if not K.ReadFile(h,buf,len(buf),C.byref(n),None):
+            if limit is not None and total>=limit:break
+            amount=len(buf) if limit is None else min(len(buf),limit-total)
+            if not K.ReadFile(h,buf,amount,C.byref(n),None):
                 error=C.get_last_error()
                 if error==38: break  # ERROR_HANDLE_EOF
                 raise C.WinError(error)
             if not n.value: break
-            chunks.append(buf.raw[:n.value])
+            chunks.append(buf.raw[:n.value]); total+=n.value
         return b''.join(chunks)
+
+
+def read_shared_bytes(path: Path, limit=None):
+    """Observer-only read; never deny write or atomic replacement on Windows.
+
+    If legacy SMB rejects the native read API, retry through a CRT wrapper of
+    an explicitly share-all Win32 handle. Do not retry sharing violations or
+    long server calls using a different handle. POSIX reads a committed inode.
+    """
+    if not WINDOWS:
+        with path.open('rb') as f:return f.read() if limit is None else f.read(limit)
+    started=time.monotonic()
+    try:
+        return read_monitor_bytes(path) if limit is None else read_monitor_bytes(path,limit)
+    except OSError as ex:
+        if isinstance(ex,BusyFile) or time.monotonic()-started>=2 or (ex.errno not in (22,9) and getattr(ex,'winerror',None) not in (1,6,50,87)):
+            raise
+        with win_open(path,0x80000000,7,3,0x80,'rb') as f:
+            return f.read() if limit is None else f.read(limit)
 
 
 @contextlib.contextmanager

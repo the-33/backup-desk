@@ -2,7 +2,7 @@
 
 A blocked OS request cannot be cancelled portably. Keep at most one request
 per channel; never create a second worker to escape a hung one. A blocked
-inventory request must not prevent heartbeat/lock observations or local UI.
+inventory request must not prevent heartbeat observations or local UI.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -36,7 +36,12 @@ class PollSlot:
                 self._key = key
                 self._result = None
             result = self._result
-            if self._worker is None and (result is None or now-result.completed >= interval):
+            # Slow/failing storage is polled with a bounded cooldown; healthy
+            # channels retain their own cadence. No duplicate OS requests.
+            cooldown=interval
+            if result is not None and (result.error or result.duration>=2):
+                cooldown=max(interval,min(30.,max(interval*2,result.duration)))
+            if self._worker is None and (result is None or now-result.completed >= cooldown):
                 def run():
                     started = time.monotonic()
                     try:

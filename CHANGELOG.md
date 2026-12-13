@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.2 — Independent observers and shared storage resilience
+
+- Remove all observer probes of the exclusive project lock. Writer ownership remains exclusively OS-enforced; remote activity is advisory. Embed project identity in snapshots and read inventory, activity and identity independently with bounded retry/cooldown. A fresh read of a complete inventory is not invalidated solely by heartbeat age.
+- Preserve atomic metadata replacement and use share-all Windows read handles, including the compatibility fallback and observer inbox/receipt reads. Never weaken the writer's manifest, checkpoint, lock or source checks. Retry transient catalog descriptor errors only after revalidating the lease; missing manifests after an error abort reconciliation.
+- Distinguish manual decisions from pending I/O and avoid full NAS scans every two seconds. Poll requests independently and wake for changes. Preserve historical rows during interrupted reads with explicit uncertainty.
+- Capture select-all target at press and apply once on release; ignore duplicate native QWindow delivery in the selection guard. Delegate the inactive reference to the current Qt focus style.
+- Validate real Windows/SMB behavior and Qt appearance before publication; kernel I/O timeouts remain outside application control.
+
 ## 1.5.1 — Shared request confirmation and consistent table UX
 
 - Separate request submission, registration, reconciliation and published-inventory confirmation. Retain the immutable inbox entry until the writer has published the matching inventory; recover this boundary after interrupted publication. Serialize shared requests with an independent short submission lock and reject decisions from obsolete inventory rows.
