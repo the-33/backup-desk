@@ -15,6 +15,7 @@ from .ignore_rules import IgnoreRules
 from .reconciliation import plan_reconciliation, record_size
 from .moves import MoveExecutor, MoveBlocked
 from .actions import ActionExecutor, decision_path, token_for
+from . import requests as project_requests
 from dataclasses import asdict
 from .telemetry import Observation, PollSlot, LatestPublisher
 from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
@@ -232,6 +233,11 @@ class Engine:
         result['excluded_paths']=sorted(self.excluded,key=str.casefold)
         result['reconciliation']=self.reconciliation
         result['conflict_rows']=list(self.action_rows.values())
+        discrepancy_paths=set(self.action_rows)
+        for group in self.reconciliation.get('moves',[]): discrepancy_paths.update(p.casefold() for p in group['old']+group['new'])
+        for group in self.reconciliation.get('unresolved',[]): discrepancy_paths.update(p.casefold() for p in [group['path'],*group['old']])
+        discrepancy_paths.update(p.casefold() for p in self.reconciliation.get('unclassified',[]))
+        result['conflicts']=len(discrepancy_paths)
         result['policy']=asdict(self.policy)
         result['policy_revision']=self.policy_revision
         if self._needs_reconciliation or self.reconciliation.get('complete') is False or (discovery and discovery[0]==str(self.source) and discovery[1]>self.last_scan and {e.rel.casefold():e.sig for e in self.entries}!={k:e.sig for k,e in discovery[2].items()}):
@@ -973,6 +979,16 @@ class Engine:
                         self.store.load_catalog(manifest_progress)
                         MoveExecutor(self).recover()
                         ActionExecutor(self).recover()
+                        requests=project_requests.consume(self)
+                        if requests:
+                            for result in requests:
+                                LOG.info("Solicitud %s: %s",result["id"],result["message"])
+                            # Policy requests become effective before this full scan.
+                            marker=read_json(self.store.meta/'project.json')
+                            policy=load_policy(self.store.meta,marker,self.profile.identity)
+                            revision=policy_revision(marker)
+                            if policy!=self.policy or revision!=self.policy_revision:
+                                self.policy=policy; self.policy_revision=revision; self.discovery=None; self.seen.clear(); self._move_digests.clear()
                         if self.audit.is_set(): self.audit.clear(); self.audit_mode=True
                         self.message='Buscando archivos nuevos o modificados'; self.update(force=True); self.scan()
                         self._execute_moves()
@@ -1051,10 +1067,14 @@ class Engine:
                 e.state='Pendiente'; e.detail=''
     def drain_queue(self):
         queue=deque(); configured=None
-        next_refresh=0.; idle_since=None
+        next_refresh=0.; idle_since=None; next_requests=time.monotonic()+10
         while not self.finish_file.is_set():
             self.check()
             now=time.monotonic()
+            if now>=next_requests:
+                next_requests=now+10
+                if project_requests.pending(self.store):
+                    self._needs_reconciliation=True; break
             priorities=self.profile.folder_priorities
             if now>=next_refresh or not queue or configured!=priorities:
                 self.merge_discovery()

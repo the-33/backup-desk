@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased — 1.5.0 development, stage C
+## Unreleased — 1.5.0 development, stage D
+
+- Reuse the existing warnings/errors tab for a hierarchical conflict tree, including file/folder actions, native multi-selection, recursive bulk choices, sortable columns, disabled automatic actions and visible ambiguous moves. Preserve staged choices by content token and policy revision, expansion, scroll and selection across refreshes and profile switches; do not remove rows on incomplete observations.
+- Add profile policy and exclusion editor at creation and editing, with shared settings, explicit destructive-policy confirmation, pattern validation and a per-path `.bckignore` preview. Nested Git rules remain evaluated by the engine during scanning.
+- Submit policy changes and manual decisions through an immutable shared request inbox, independent of the current writer lock. The actual source owner consumes requests after transaction recovery and before a complete scan. Record acknowledgements, prevent stale-policy requests, and make policy commit replay safe. A receipt acknowledges registration, not successful execution; actual conflicts remain until the inventory confirms resolution.
+- Keep storage request I/O off the Qt UI thread, retain pending request identifiers locally, and prevent updater handoff during submissions. Existing source/data durability and exclusivity safeguards remain in place. Qt/Windows CI and real storage acceptance remain release gates. Do not tag this intermediate build.
+
+### Stage C
 
 - Reevaluate missing and modified records under the current shared policy, including previously verified conflict variants. Keep automatically conserved discrepancies visible; bind explicit decisions to source signature, manifest and policy revision.
 - Add restartable delete and replacement transactions under the exclusive lease, with verified staging, persistent intent, recovery before scanning, manifest update and committed history before reclaiming old data. Never overwrite an untracked primary or delete an ambiguous legacy version history. Retain displaced legacy primaries lacking a historical checksum in recovery.

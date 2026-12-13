@@ -414,3 +414,75 @@ def test_folder_priority_callback_does_not_retain_receiver(app):
         assert changes==[('p','A',1)]
     finally:
         delete(tree)
+
+# Phase D: actual Qt tree, native selection and shared policy editor.
+def discrepancy(rel,kind='deleted',editable=True,revision='legacy',token='a'*64,amount=10):
+    return {'rel':rel,'kind':kind,'editable':editable,'revision':revision,'token':token,'size':amount,'mtime':1700000000000000000,'state':'pending' if editable else 'kept','action':'pending' if editable else 'keep'}
+
+
+def test_conflicts_tree_multiselection_recursive_and_readonly(app):
+    from backup_desk.conflict_ui import ConflictTree, COL_ACTION, CHOICES
+    tree=ConflictTree()
+    try:
+        rows=[discrepancy('MAKING_OF/DIA_1/a.xml'),discrepancy('MAKING_OF/DIA_2/b.xml'),discrepancy('VIDEO/c.mov','modified'),discrepancy('MAKING_OF/DIA_1/readonly.xml',editable=False)]
+        tree.set_rows('project',rows)
+        assert tree.topLevelItemCount()==2
+        assert tree.items['D:MAKING_OF/DIA_1'].childCount()==2
+        a=tree.items['F:MAKING_OF/DIA_1/a.xml'];b=tree.items['F:MAKING_OF/DIA_2/b.xml'];c=tree.items['F:VIDEO/c.mov'];automatic=tree.items['F:MAKING_OF/DIA_1/readonly.xml']
+        for i in (a,b,c,automatic):i.setSelected(True)
+        tree.choose('F:MAKING_OF/DIA_1/a.xml','delete')
+        assert {r['rel'] for r in tree.decisions()}=={'MAKING_OF/DIA_1/a.xml','MAKING_OF/DIA_2/b.xml'}
+        assert not automatic.data(COL_ACTION,CHOICES)
+        tree.clearSelection();tree.items['D:MAKING_OF'].setSelected(True)
+        tree.choose('D:MAKING_OF','keep')
+        assert all(r['action']=='keep' for r in tree.decisions()) and len(tree.decisions())==2
+        tree.set_rows('project',[{**r,'revision':'b'*32} for r in rows])
+        assert not tree.decisions()
+    finally:tree.close();tree.deleteLater();app.processEvents()
+
+
+def test_conflicts_tree_preserves_selection_expansion_staging_and_sort(app):
+    from backup_desk.conflict_ui import ConflictTree,COL_ACTION,CHOICES
+    tree=ConflictTree()
+    try:
+        rows=[discrepancy('A/deep/a.xml',amount=1000),discrepancy('A/deep/b.xml',amount=9)]
+        tree.set_rows('p',rows);folder=tree.items['D:A/deep'];folder.setExpanded(True)
+        tree.items['F:A/deep/b.xml'].setSelected(True);tree.choose('F:A/deep/b.xml','delete')
+        tree.sortItems(3,Qt.SortOrder.AscendingOrder);assert folder.child(0).text(0)=='b.xml'
+        tree.set_rows('p',[{**r,'state':'requested'} for r in rows]);assert tree.items['D:A/deep'].isExpanded()
+        assert tree.items['F:A/deep/b.xml'].isSelected() and len(tree.decisions())==1
+        tree.set_rows('other',[]);tree.set_rows('p',rows)
+        assert tree.items['D:A/deep'].isExpanded() and len(tree.decisions())==1
+        tree.set_rows('p',rows,locked=True)
+        assert not tree.items['F:A/deep/b.xml'].data(COL_ACTION,CHOICES) and len(tree.decisions())==1
+    finally:tree.close();tree.deleteLater();app.processEvents()
+
+
+def test_policy_editor_loads_and_validates_shared_rules(app):
+    from backup_desk.conflict_ui import PolicyEditor
+    from backup_desk.policy import Policy
+    initial=Policy(modified='ask',deleted='keep',respect_gitignore=True,bckignore='*.xml\n!/a.xml')
+    editor=PolicyEditor(initial)
+    try:
+        assert editor.value()==initial
+        editor.preview_path.setText('a.xml');editor.preview();assert 'Incluido explícitamente' in editor.note.text()
+        editor.preview_path.setText('b.xml');editor.preview();assert 'Excluido' in editor.note.text()
+        editor.deleted.setCurrentIndex(editor.deleted.findData('delete'));assert editor.value().deleted=='delete'
+    finally:editor.close();editor.deleteLater();app.processEvents()
+
+
+def test_conflicts_panel_reuses_existing_tab_and_keeps_historical_rows(app,tmp_path,monkeypatch):
+    monkeypatch.setattr(ui,'DATA',tmp_path);monkeypatch.setattr(ui,'autostart_enabled',lambda:False);monkeypatch.setattr(ui.MainWindow,'check_update',lambda self:None)
+    window=ui.MainWindow([])
+    try:
+        assert window.tabs.count()==5 and window.tabs.tabText(3)=='Avisos y errores'
+        assert window.issue_tabs.count()==2
+        window.current_id='p';row=discrepancy('A/old.xml');window.snapshots['p']={'source_inventory_complete':True,'conflict_rows':[row]};window.render_errors()
+        assert len(window.conflict_tree.rows)==1 and not window.conflict_tree.locked
+        window.snapshots['p']={'source_inventory_complete':False,'conflict_rows':[]};window.render_errors()
+        assert len(window.conflict_tree.rows)==1 and window.conflict_tree.locked
+        window.snapshots['p']={'source_inventory_complete':True,'conflict_rows':[]};window.render_errors()
+        assert not window.conflict_tree.rows
+    finally:
+        for timer in (window.timer,window.update_timer,window.accent_timer,window.layout_timer,window.request_timer):timer.stop()
+        window.closing=True;window.tray.hide();window.close()

@@ -1252,3 +1252,112 @@ def test_delete_version_history_requires_review(project):
     r=w.store.get('x.mov'); f.unlink(); configure_policy(w,deleted='delete'); w.cycle()
     assert (p.destination/'x.mov').read_bytes()==b'old' and (p.destination/r['target']).read_bytes()==b'new data'
     assert w.last_snapshot['conflict_rows'][0]['state']=='blocked'
+
+# Phase D: asynchronous UI intent handoff to the engine holding the project lock.
+def test_ui_request_can_be_sent_while_writer_holds_lock(project):
+    from backup_desk import requests
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    row=w.last_snapshot['conflict_rows'][0]
+    with io.project_lock(w.store.meta/'lock'):
+        ident=requests.enqueue(p,'decisions',[{**row,'action':'delete'}],row['revision'])
+        assert (p.destination/'old.xml').exists() and requests.result_for(p,ident) is None
+    other=new(replace(p,id='observer-turned-writer')); other.cycle()
+    assert not (p.destination/'old.xml').exists()
+    assert requests.result_for(p,ident)['ok'] and not requests.pending(other.store)
+    assert not other.last_snapshot['conflict_rows']
+
+
+def test_ui_policy_request_applies_retroactively(project):
+    from backup_desk import requests
+    from dataclasses import asdict
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    policy,rev,exists=requests.current_policy(p); assert exists
+    ident=requests.enqueue(p,'policy',asdict(replace(policy,deleted='keep')),rev)
+    assert w.last_snapshot['conflict_rows'][0]['editable']
+    w.cycle(); row=w.last_snapshot['conflict_rows'][0]
+    assert row['state']=='kept' and not row['editable'] and requests.result_for(p,ident)['ok']
+    policy,rev,_=requests.current_policy(p)
+    ident=requests.enqueue(p,'policy',asdict(replace(policy,deleted='delete')),rev)
+    w.cycle(); assert not (p.destination/'old.xml').exists() and requests.result_for(p,ident)['ok']
+
+
+def test_ui_decision_request_cannot_authorize_changed_source(project):
+    from backup_desk import requests
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    row=w.last_snapshot['conflict_rows'][0]
+    ident=requests.enqueue(p,'decisions',[{**row,'action':'delete'}],row['revision'])
+    put(src,'old.xml',b'new data');w.cycle()
+    assert (p.destination/'old.xml').read_bytes()==b'abc'
+    assert requests.result_for(p,ident)['ok'] # accepted intent, not execution
+    assert not list((w.store.meta/'decisions').glob('*.json'))
+
+
+def test_ui_policy_request_conflicting_revision_is_rejected(project):
+    from backup_desk import requests
+    from dataclasses import asdict
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    policy,rev,_=requests.current_policy(p)
+    ident=requests.enqueue(p,'policy',asdict(replace(policy,deleted='delete')),rev)
+    configure_policy(w,deleted='keep'); w.cycle()
+    assert not requests.result_for(p,ident)['ok']
+    assert (p.destination/'old.xml').exists() and not w.last_snapshot['conflict_rows'][0]['editable']
+
+
+def test_new_ui_policy_does_not_override_existing(project):
+    from backup_desk import requests
+    from backup_desk.policy import Policy
+    src,_,p=project; put(src,'ignored.xml',b'abc')
+    requests.initialize_policy(p,Policy(bckignore='*.xml'))
+    policy,_,exists=requests.current_policy(p);assert exists and policy.bckignore=='*.xml'
+    with pytest.raises(ValueError):requests.initialize_policy(p,Policy(deleted='delete'))
+    w=new(p);ready(w);assert not (p.destination/'ignored.xml').exists()
+    assert not w.entries and w.last_snapshot['files']==0
+    assert w.last_snapshot['policy']['bckignore']=='*.xml'
+
+
+def test_ui_request_replay_after_receipt_does_not_change_policy(project,monkeypatch):
+    from backup_desk import requests
+    from dataclasses import asdict
+    src,_,p=project;put(src,'x',b'x');w=new(p);ready(w)
+    policy,rev,_=requests.current_policy(p)
+    ident=requests.enqueue(p,'policy',asdict(replace(policy,deleted='keep')),rev)
+    request=requests.pending(w.store)[0]; data=request.read_bytes()
+    w.cycle();assert requests.result_for(p,ident)['ok'];saved_rev=requests.current_policy(p)[1]
+    request.write_bytes(data);w.cycle()
+    assert requests.current_policy(p)[1]==saved_rev and not request.exists()
+
+
+def test_ui_request_rejects_noneditable_and_duplicate_rows(project):
+    from backup_desk import requests
+    src,_,p=project; f=put(src,'x',b'x');w=new(p);ready(w);f.unlink();w.cycle();row=w.last_snapshot['conflict_rows'][0]
+    with pytest.raises(ValueError):requests.enqueue(p,'decisions',[{**row,'editable':False,'action':'delete'}],row['revision'])
+    with pytest.raises(ValueError):requests.enqueue(p,'decisions',[{**row,'action':'delete'}]*2,row['revision'])
+    assert not requests.pending(w.store)
+
+
+def test_ui_policy_request_recovers_after_commit_before_receipt(project,monkeypatch):
+    from backup_desk import requests
+    from dataclasses import asdict
+    src,_,p=project; f=put(src,'old.xml',b'abc');w=new(p);ready(w);f.unlink();w.cycle()
+    policy,rev,_=requests.current_policy(p)
+    ident=requests.enqueue(p,'policy',asdict(replace(policy,deleted='keep')),rev)
+    original=requests.atomic_json
+    def fail_receipt(path,*args,**kw):
+        if path.parent.name=='results':raise OSError('simulated connection loss after marker commit')
+        return original(path,*args,**kw)
+    monkeypatch.setattr(requests,'atomic_json',fail_receipt);w.cycle()
+    assert requests.current_policy(p)[1]==ident and requests.result_for(p,ident) is None
+    assert requests.pending(w.store)
+    monkeypatch.setattr(requests,'atomic_json',original);w.cycle()
+    assert requests.result_for(p,ident)['ok'] and not requests.pending(w.store)
+    assert not w.last_snapshot['conflict_rows'][0]['editable'] and (p.destination/'old.xml').exists()
+
+
+def test_invalid_regex_in_ui_policy_is_a_validation_error(project):
+    from backup_desk import requests
+    from backup_desk.policy import Policy
+    from dataclasses import asdict
+    src,_,p=project; put(src,'x',b'x');w=new(p);ready(w)
+    policy,rev,_=requests.current_policy(p)
+    with pytest.raises(ValueError):requests.enqueue(p,'policy',asdict(replace(policy,bckignore='[z-a]')),rev)
+    assert not requests.pending(w.store) and requests.current_policy(p)[0]==Policy()

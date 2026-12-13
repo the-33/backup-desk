@@ -77,7 +77,7 @@ def policy_revision(marker):
     return value
 
 
-def save_policy(meta, identity, policy, check, expected, *, expected_revision=None):
+def save_policy(meta, identity, policy, check, expected, *, expected_revision=None, new_revision=None):
     """Caller holds the exclusive project lease and passes a forced lease check.
 
     Compare-and-swap prevents editing an outdated policy. A failed commit leaves
@@ -91,7 +91,9 @@ def save_policy(meta, identity, policy, check, expected, *, expected_revision=No
     for pending in (meta/'moves'/'pending.json',meta/'operations'/'pending.json'):
         io.check_components(pending)
         if pending.exists(): raise ValueError('Hay una operación pendiente de recuperar')
-    revision=policy_revision(current) if policy==expected else uuid.uuid4().hex
+    if new_revision is not None and (not isinstance(new_revision,str) or len(new_revision)!=32 or any(c not in '0123456789abcdef' for c in new_revision)):
+        raise ValueError('Nueva revisión de política no válida')
+    revision=policy_revision(current) if policy==expected else (new_revision or uuid.uuid4().hex)
     data=policy.bckignore.encode('utf-8'); sha=hashlib.sha256(data).hexdigest(); path=_rule_path(meta,sha)
     io.check_components(path); path.parent.mkdir(parents=True,exist_ok=True); io.check_components(path)
     try:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json, logging, os, sys, threading, time, weakref
 from html import escape
-from dataclasses import replace
+from dataclasses import replace, asdict
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 from shiboken6 import isValid
@@ -18,6 +18,9 @@ from .priorities import folder_counts, effective_priority
 from .notifications import CompletionNotifications, profile_key
 from . import __version__, updater
 from .migration import migrate_local
+from .policy import Policy
+from . import requests as project_requests
+from .conflict_ui import ConflictTree, PolicyEditor, conflict_rows
 
 
 def dt(t): return time.strftime('%d/%m/%Y %H:%M:%S',time.localtime(t)) if t else '—'
@@ -42,10 +45,12 @@ def icon():
     return _app_icon
 
 class ProfileDialog(QDialog):
-    def __init__(self,parent=None,old=None):
-        super().__init__(parent); self.old=old; self.profile=None; self.setWindowTitle('Configurar respaldo'); self.resize(690,350)
+    def __init__(self,parent=None,old=None,policy_info=None):
+        super().__init__(parent); self.old=old; self.profile=None; self.setWindowTitle('Configurar respaldo'); self.resize(760,550)
+        self.policy_info=policy_info; self.policy=policy_info[0] if policy_info else Policy()
         layout=QVBoxLayout(self); intro=QLabel('Selecciona el disco y la carpeta de origen. El respaldo conservará su estructura en una carpeta con el sufijo _BACKUP.'); intro.setWordWrap(True); layout.addWidget(intro)
-        form=QFormLayout(); layout.addLayout(form)
+        tabs=QTabWidget(); layout.addWidget(tabs,1); general=QWidget(); general_layout=QVBoxLayout(general); tabs.addTab(general,'General')
+        form=QFormLayout(); general_layout.addLayout(form)
         self.name=QLineEdit(old.name if old else ''); self.drive=QComboBox(); self.refresh_btn=QPushButton('Actualizar'); self.refresh_btn.clicked.connect(self.refresh)
         r=QHBoxLayout(); r.addWidget(self.drive,1); r.addWidget(self.refresh_btn); form.addRow('Disco de origen',r)
         self.src=QLineEdit(); self.src.setPlaceholderText('Selecciona una carpeta del disco'); self.src.setReadOnly(True)
@@ -57,7 +62,8 @@ class ProfileDialog(QDialog):
         for label,value in [('Automático (4 MiB)',0),('1 MiB',1),('4 MiB',4),('8 MiB',8),('16 MiB',16)]:self.block_size.addItem(label,value)
         self.block_size.setCurrentIndex(self.block_size.findData(old.transfer_block_mib if old else 0));self.block_size.setToolTip('Tamaño de cada lectura/escritura. Los checkpoints siguen siendo de 64 MiB para poder cambiar de ordenador.');form.addRow('Bloque de transferencia',self.block_size)
         self.preview=QLabel();self.preview.setWordWrap(True);form.addRow('Destino final',self.preview)
-        note=QLabel('El destino puede ser un disco local, extraíble o una carpeta de red. Windows gestiona las conexiones y credenciales. Para monitorizar desde otro equipo, abre el mismo respaldo físico, no una copia independiente. El origen nunca se modifica.');note.setWordWrap(True);layout.addWidget(note)
+        note=QLabel('El destino puede ser un disco local, extraíble o una carpeta de red. Windows gestiona las conexiones y credenciales. Para monitorizar desde otro equipo, abre el mismo respaldo físico, no una copia independiente. El origen nunca se modifica.');note.setWordWrap(True);general_layout.addWidget(note);general_layout.addStretch(1)
+        self.policy_editor=PolicyEditor(self.policy,available=old is None or policy_info is not None);tabs.addTab(self.policy_editor,'Comportamiento y exclusiones')
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(self.finish);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
         self.refresh(); self.drive.currentIndexChanged.connect(self.drive_changed); self.dest.textChanged.connect(self.update_preview);self.src.textChanged.connect(self.update_preview)
         if old:
@@ -108,6 +114,11 @@ class ProfileDialog(QDialog):
                     if self.old.hardware_id and self.profile.hardware_id!=self.old.hardware_id: raise ValueError('El disco seleccionado no coincide con la identidad física del perfil.')
                     self.profile=replace(self.profile,id=self.old.id,automatic=self.old.automatic,folder_priorities=self.old.folder_priorities if self.profile.identity==self.old.identity else {})
             self.profile=replace(self.profile,transfer_block_mib=self.block_size.currentData()).validate()
+            if self.policy_editor.isEnabled():
+                desired=self.policy_editor.value()
+                if desired!=self.policy and (desired.deleted=='delete' and self.policy.deleted!='delete' or desired.modified=='replace' and self.policy.modified!='replace'):
+                    if QMessageBox.warning(self,APP,'Esta política puede eliminar o sustituir archivos ya respaldados, incluidos conflictos anteriores. El origen nunca se modifica. ¿Confirmar?',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+                self.policy=desired
             self.accept()
         except (OSError,ValueError) as e: QMessageBox.warning(self,APP,str(e))
 
@@ -115,6 +126,7 @@ class Bridge(QObject):
     update=Signal(str,object)
     release=Signal(object,object)
     update_progress=Signal(str,object,object)
+    project_command=Signal(object,object)
 
 class Worker:
     def __init__(self,p,bridge):
@@ -477,6 +489,8 @@ def status_icon(state,palette):
 class MainWindow(QMainWindow):
     def __init__(self,profiles,tray_start=False):
         super().__init__();self.profiles=profiles;self.workers={};self.snapshots={};self.bridge=Bridge();self.bridge.update.connect(self.receive);self.closing=False;self.last_render=0;self.last_table=0;self.completion_notifications=CompletionNotifications(DATA/'notifications.json');self.current_id=None
+        self.command_context=None;self.command_thread=None;self.pending_requests={};self.request_poll_at=0.;self.request_notes={};self.bridge.project_command.connect(self.project_command_done)
+        self.restore_request_tracking()
         self.setWindowTitle(APP+" · "+__version__);self.setWindowIcon(icon());self.resize(1220,820);self.setMinimumSize(820,600)
         root=QWidget();self.setCentralWidget(root);base=QHBoxLayout(root);base.setContentsMargins(6,6,6,6);base.setSpacing(4)
         self.main_split=QSplitter(Qt.Orientation.Horizontal);self.main_split.setHandleWidth(7);base.addWidget(self.main_split)
@@ -487,7 +501,7 @@ class MainWindow(QMainWindow):
         for title,fn in [('Nuevo respaldo…',self.add),('Abrir respaldo existente…',self.attach_backup),('Editar perfil…',self.edit),('Importar perfil…',self.import_profile),('Exportar perfil…',self.export_profile),('Quitar perfil',self.remove)]:
             b=QPushButton(title);b.clicked.connect(fn);sidebar.addWidget(b)
         self.startup=QCheckBox('Iniciar con Windows');self.startup.setChecked(autostart_enabled());self.startup.toggled.connect(self.toggle_startup);sidebar.addWidget(self.startup)
-        side=QLabel('Sin borrado ni sobrescritura automáticos.');side.setWordWrap(True);sidebar.addWidget(side)
+        side=QLabel('El origen nunca se modifica. El destino sigue las políticas del perfil.');side.setWordWrap(True);sidebar.addWidget(side)
         right=QWidget();body=QVBoxLayout(right);body.setContentsMargins(4,5,4,5);body.setSpacing(5);self.main_split.addWidget(right);self.main_split.setStretchFactor(1,1);self.main_split.setSizes([210,1000]);self.main_split.setChildrenCollapsible(False)
         top=QHBoxLayout();body.addLayout(top);self.title=plain_label('Tus respaldos');emphasize(self.title,18);top.addWidget(self.title,1)
         self.pause=QPushButton('Pausar');self.pause.clicked.connect(self.toggle_pause);top.addWidget(self.pause);self.audit=QPushButton('Verificar todo');self.audit.clicked.connect(self.request_audit);top.addWidget(self.audit);self.open_dest=QPushButton('Abrir destino');self.open_dest.clicked.connect(self.open_folder);top.addWidget(self.open_dest)
@@ -523,17 +537,26 @@ class MainWindow(QMainWindow):
         overview=QWidget();ov=QVBoxLayout(overview);ov.setContentsMargins(3,3,3,3);self.groups=folder_tree();ov.addWidget(self.groups);self.states=QLabel('');self.states.setWordWrap(True);ov.addWidget(self.states);self.tabs.addTab(overview,'Carpetas')
         files=QWidget();fl=QVBoxLayout(files);fl.setContentsMargins(3,3,3,3);filters=QHBoxLayout();self.search=QLineEdit();self.search.setPlaceholderText('Buscar ruta o nombre…');self.search.textChanged.connect(self.render_files);filters.addWidget(self.search,1);self.filter=QComboBox();self.filter.addItems(['Todos','Pendientes','Verificados','Conflictos','Solo NAS','Errores']);self.filter.currentTextChanged.connect(self.render_files);filters.addWidget(self.filter);fl.addLayout(filters);self.files=table(['Archivo','Tamaño','Estado','Detalle']);fl.addWidget(self.files);self.file_note=QLabel('');fl.addWidget(self.file_note);self.tabs.addTab(files,'Archivos')
         history=QWidget();hl=QVBoxLayout(history);hl.setContentsMargins(3,3,3,3);self.history_search=QLineEdit();self.history_search.setPlaceholderText('Buscar en los archivos respaldados…');self.history_search.textChanged.connect(self.render_history);hl.addWidget(self.history_search);self.history=table(['Archivo original','Tamaño','Verificado el','Equipo','Destino / SHA-256']);self.history.setColumnWidth(2,150);self.history.setColumnWidth(4,350);hl.addWidget(self.history);self.history_note=QLabel('');self.history_note.setWordWrap(True);hl.addWidget(self.history_note);self.tabs.addTab(history,'Inventario destino')
-        self.errors=QPlainTextEdit();self.errors.setReadOnly(True);self.tabs.addTab(self.errors,'Avisos y errores')
+        issues=QWidget();il=QVBoxLayout(issues);il.setContentsMargins(3,3,3,3);self.issue_tabs=QTabWidget();il.addWidget(self.issue_tabs)
+        conflicts=QWidget();cl=QVBoxLayout(conflicts);cl.setContentsMargins(3,3,3,3)
+        toolbar=QHBoxLayout();self.conflict_count=plain_label('Conflictos');toolbar.addWidget(self.conflict_count,1)
+        expand=QPushButton('Expandir todo');collapse=QPushButton('Contraer todo');toolbar.addWidget(expand);toolbar.addWidget(collapse);cl.addLayout(toolbar)
+        self.conflict_tree=ConflictTree();cl.addWidget(self.conflict_tree,1);expand.clicked.connect(self.conflict_tree.expandAll);collapse.clicked.connect(self.conflict_tree.collapseAll)
+        actions=QHBoxLayout();self.conflict_note=plain_label();self.conflict_note.setWordWrap(True);actions.addWidget(self.conflict_note,1)
+        self.reset_conflicts=QPushButton('Restablecer');self.reset_conflicts.clicked.connect(self.conflict_tree.reset_decisions);actions.addWidget(self.reset_conflicts)
+        self.apply_conflicts=QPushButton('Aplicar decisiones');self.apply_conflicts.clicked.connect(self.submit_conflicts);actions.addWidget(self.apply_conflicts);cl.addLayout(actions)
+        self.conflict_tree.changed.connect(self.refresh_conflict_controls);self.issue_tabs.addTab(conflicts,'Conflictos')
+        self.errors=QPlainTextEdit();self.errors.setReadOnly(True);self.issue_tabs.addTab(self.errors,'Avisos técnicos');self.tabs.addTab(issues,'Avisos y errores')
         self.logview=QPlainTextEdit();self.logview.setReadOnly(True);self.tabs.addTab(self.logview,'Registro local');self.tabs.currentChanged.connect(self.refresh_tab)
         self.footer=plain_label();self.footer.setWordWrap(True);set_pixel_font(self.footer,11);body.addWidget(self.footer)
         self.layout_settings=QSettings(str(DATA/'layout.ini'),QSettings.Format.IniFormat)
-        self.layout_objects={'sidebar':self.main_split,'sections':self.sections,'transfer':self.transfer_split,'groups_tree_v2':self.groups.header(),'files':self.files.horizontalHeader(),'history':self.history.horizontalHeader()}
+        self.layout_objects={'sidebar':self.main_split,'sections':self.sections,'transfer':self.transfer_split,'groups_tree_v2':self.groups.header(),'files':self.files.horizontalHeader(),'history':self.history.horizontalHeader(),'conflicts_tree':self.conflict_tree.header()}
         for name,obj in self.layout_objects.items():
             saved=self.layout_settings.value(name)
             if saved is not None:obj.restoreState(saved)
         self.layout_timer=QTimer(self);self.layout_timer.setSingleShot(True);self.layout_timer.timeout.connect(self.save_layout)
         for sp in (self.main_split,self.sections,self.transfer_split):sp.splitterMoved.connect(self.schedule_layout)
-        for header in (self.groups.header(),self.files.horizontalHeader(),self.history.horizontalHeader()):header.sectionResized.connect(self.schedule_layout);header.sectionMoved.connect(self.schedule_layout);header.sortIndicatorChanged.connect(self.schedule_layout)
+        for header in (self.groups.header(),self.files.horizontalHeader(),self.history.horizontalHeader(),self.conflict_tree.header()):header.sectionResized.connect(self.schedule_layout);header.sectionMoved.connect(self.schedule_layout);header.sortIndicatorChanged.connect(self.schedule_layout)
         for widget,render in ((self.files,self.render_files),(self.history,self.render_history)):
             header=widget.horizontalHeader();header.setSectionsClickable(True);header.setSortIndicatorShown(True)
             if self.layout_settings.value('files' if widget is self.files else 'history') is None:header.setSortIndicator(0,Qt.SortOrder.AscendingOrder)
@@ -543,6 +566,7 @@ class MainWindow(QMainWindow):
         if geom is not None:self.restoreGeometry(geom)
         self.create_tray()
         self.timer=QTimer(self);self.timer.timeout.connect(self.render);self.timer.start(100)
+        self.request_timer=QTimer(self);self.request_timer.timeout.connect(self.poll_requests);self.request_timer.start(5000)
         self.theme=QComboBox();self.theme.addItems(['Automático','Claro','Oscuro']);self.theme.setCurrentText(load_theme());self.theme.currentTextChanged.connect(self.change_theme);sidebar.addWidget(QLabel('Apariencia'));sidebar.addWidget(self.theme)
         b=QPushButton('Buscar actualizaciones');b.clicked.connect(self.manual_check);sidebar.addWidget(b)
         options=QPushButton('Opciones de actualización…');options.clicked.connect(self.update_settings);sidebar.addWidget(options)
@@ -758,12 +782,14 @@ class MainWindow(QMainWindow):
             if (not configured['enabled'] and not self.update_manual) or configured['repo']!=result[2]:
                 self.close_update_progress();self.update_note.setText('Configuración de actualización cambiada');return
         except (OSError,ValueError):self.close_update_progress();return
+        if self.command_context is not None:
+            self.close_update_progress();self.update_note.setText('Actualización disponible · solicitud de almacenamiento en curso');return
         self.pending_update=result;self.update_draining=True
         self.show_update_progress('Actualización '+result[0]['tag']+' · esperando que termine el archivo en curso',0,0)
         for w in self.workers.values():w.engine.finish_file.set()
         self.drain_timer.start(500)
     def drain_update(self):
-        if any(w.thread.is_alive() for w in self.workers.values()):return
+        if self.command_context is not None or any(w.thread.is_alive() for w in self.workers.values()):return
         work=self.pending_update[1]
         if self.update_helper is None:
             self.save_layout()
@@ -798,20 +824,25 @@ class MainWindow(QMainWindow):
         if pid!=self.current_id:
             for table_widget in (self.files,self.history):
                 table_widget.selectionModel().clear();table_widget._rows=None
-        self.current_id=pid;self.last_table=0;self.speed_graph.reset();self.render(force=True)
+        self.current_id=pid;self.last_table=0;self.speed_graph.reset();self.render(force=True);self.render_errors()
     def unique(self,p,ignore=None):
         for old in self.profiles:
             if old.id!=ignore and str(old.destination).casefold()==str(p.destination).casefold():raise ValueError('Ya existe un perfil local con ese destino.')
         return p
     def add(self):
-        if self.update_draining:return
+        if self.update_draining or self.command_context is not None:return
         d=ProfileDialog(self)
         if d.exec():
             try:p=self.unique(d.profile)
             except ValueError as e:QMessageBox.warning(self,APP,str(e));return
-            self.profiles.append(p);self.persist();self.workers[p.id]=Worker(p,self.bridge);self.populate(p.id)
+            if d.policy!=Policy():
+                desired=d.policy
+                self.start_project_command('create',p,lambda:project_requests.initialize_policy(p,desired));return
+            self.finish_add(p)
+    def finish_add(self,p):
+        self.profiles.append(p);self.persist();self.workers[p.id]=Worker(p,self.bridge);self.populate(p.id)
     def attach_backup(self):
-        if self.update_draining:return
+        if self.update_draining or self.command_context is not None:return
         folder=QFileDialog.getExistingDirectory(self,'Abrir carpeta de respaldo existente','Z:\\')
         if not folder:return
         try:p=self.unique(Profile.from_backup(folder))
@@ -825,24 +856,116 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self,APP,'El motor está cerrando una operación de disco/red. Repite esta acción cuando se haya detenido.');return False
         self.workers.pop(p.id,None);return True
     def edit(self):
-        if self.update_draining:return
+        if self.update_draining or self.command_context is not None:return
         p=self.selected()
         if not p:return
-        d=ProfileDialog(self,p)
+        self.start_project_command('read_policy',p,lambda:project_requests.current_policy(p))
+    def edit_loaded(self,p,info):
+        if self.update_draining or p not in self.profiles:return
+        d=ProfileDialog(self,p,info)
         if not d.exec():return
         try:new=self.unique(d.profile,p.id)
         except ValueError as e:QMessageBox.warning(self,APP,str(e));return
-        if not self.stop_worker(p):return
+        changed=info is not None and d.policy!=info[0]
+        if changed and (new.identity!=p.identity or new.destination!=p.destination):
+            QMessageBox.warning(self,APP,'Guarda primero el cambio de destino/origen y vuelve a editar su política compartida.');return
+        if (changed or new!=p) and p.id in self.pending_requests:
+            QMessageBox.warning(self,APP,'Hay una solicitud compartida pendiente de confirmar.');return
+        if new!=p and not self.stop_worker(p):return
+        if changed:
+            desired=d.policy
+            def submit():
+                if info[2]:return project_requests.enqueue(new,'policy',asdict(desired),info[1])
+                project_requests.initialize_policy(new,desired);return None
+            self.start_project_command('save_policy',p,submit,new);return
+        if new!=p:self.finish_edit(p,new)
+    def finish_edit(self,p,new):
         self.profiles[self.profiles.index(p)]=new;self.snapshots.pop(p.id,None);self.persist();self.workers[new.id]=Worker(new,self.bridge);self.populate(new.id)
+    def restore_request_tracking(self):
+        try: stored=read_json(DATA/'project-requests.json',{})
+        except (OSError,ValueError,TypeError):return
+        if not isinstance(stored,dict):return
+        valid_ids={p.id for p in self.profiles}
+        for pid,row in stored.items():
+            if pid not in valid_ids or not isinstance(row,list) or len(row)!=2:continue
+            ident,label=row
+            if not isinstance(ident,str) or len(ident)!=32 or any(c not in '0123456789abcdef' for c in ident) or label not in ('Política','Decisiones'):continue
+            self.pending_requests[pid]=(ident,label);self.request_notes[pid]=label+' pendiente de confirmación en el destino.'
+    def save_request_tracking(self):
+        try: DATA.mkdir(parents=True,exist_ok=True);atomic_json(DATA/'project-requests.json',self.pending_requests)
+        except OSError:logging.warning('No se pudo guardar seguimiento local de solicitudes',exc_info=True)
+    def start_project_command(self,kind,p,fn,extra=None):
+        if self.command_context is not None:return False
+        self.command_context=(kind,p,extra);bridge=self.bridge
+        def run():
+            try:value=fn();error=None
+            except Exception as ex: value=None;error=str(ex) or type(ex).__name__;logging.warning('Solicitud de respaldo: %s',error,exc_info=True)
+            bridge.project_command.emit(value,error)
+        self.command_thread=threading.Thread(target=run,daemon=True,name='backup-project-command');self.command_thread.start()
+        self.refresh_conflict_controls();return True
+    def project_command_done(self,value,error):
+        if self.command_context is None:return
+        kind,p,extra=self.command_context;self.command_context=None;self.command_thread=None
+        if kind=='read_policy':
+            if error:QMessageBox.warning(self,APP,'No se pudo leer la política compartida. Solo se podrán editar los ajustes locales.\n'+error)
+            self.edit_loaded(p,None if error else value)
+        elif kind=='create':
+            if error:QMessageBox.warning(self,APP,error)
+            else:self.finish_add(p)
+        elif kind=='save_policy':
+            if error:
+                if p.id not in self.workers:self.workers[p.id]=Worker(p,self.bridge)
+                QMessageBox.warning(self,APP,error)
+            else:
+                if extra!=p:self.finish_edit(p,extra)
+                if value:self.pending_requests[p.id]=(value,'Política');self.request_notes[p.id]='Política enviada. Se aplicará en el siguiente escaneo seguro.'
+                else:self.request_notes[p.id]='Política inicial guardada.'
+        elif kind=='decisions':
+            if error:QMessageBox.warning(self,APP,error)
+            else:
+                self.conflict_tree.submitted(extra,p.id)
+                self.pending_requests[p.id]=(value,'Decisiones');self.request_notes[p.id]='Decisiones enviadas. No se retiran los conflictos hasta confirmar su resolución.'
+        elif kind=='receipt':
+            if value is not None and not error:
+                self.pending_requests.pop(p.id,None);self.request_notes[p.id]=str(value.get('message','Solicitud recibida'))
+                if not value.get('ok'):QMessageBox.warning(self,APP,self.request_notes[p.id])
+            elif error:self.request_notes[p.id]='Solicitud pendiente; no se pudo consultar la confirmación: '+error
+        if kind in ('save_policy','decisions','receipt'):self.save_request_tracking()
+        self.render_errors()
+    def poll_requests(self):
+        if self.update_draining or self.command_context is not None or not self.pending_requests:return
+        profiles=[p for p in self.profiles if p.id in self.pending_requests]
+        if not profiles:return
+        index=int(self.request_poll_at)%len(profiles);self.request_poll_at+=1
+        p=profiles[index];ident,_=self.pending_requests[p.id]
+        self.start_project_command('receipt',p,lambda:project_requests.result_for(p,ident))
+    def submit_conflicts(self):
+        p=self.selected();rows=self.conflict_tree.decisions()
+        if not p or not rows or self.update_draining or self.command_context is not None or p.id in self.pending_requests:return
+        if QMessageBox.question(self,APP,f'¿Enviar {len(rows)} decisiones? Se revalidarán con el origen y la política actual antes de modificar el destino.',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        revisions={r.get('revision') for r in rows}
+        if len(revisions)!=1:QMessageBox.warning(self,APP,'Revisiones incompatibles; actualiza el inventario.');return
+        revision=revisions.pop();self.start_project_command('decisions',p,lambda:project_requests.enqueue(p,'decisions',rows,revision),rows)
+    def refresh_conflict_controls(self):
+        tree=self.conflict_tree;pending=len(tree.decisions());rows=list(tree.rows.values());manual=sum(bool(r.get('editable')) for r in rows)
+        self.conflict_count.setText(f'{len(rows)} conflictos · {manual} manuales · {len(rows)-manual} automáticos / revisión')
+        busy=self.command_context is not None or self.current_id in self.pending_requests or self.update_draining
+        self.apply_conflicts.setEnabled(bool(pending and not busy and not tree.locked));self.reset_conflicts.setEnabled(bool(pending and not busy))
+        note=self.request_notes.get(self.current_id,'')
+        if self.command_context is not None and self.command_context[1].id==self.current_id and self.command_context[0]!='receipt':note='Consultando / registrando solicitud de almacenamiento…'
+        elif tree.locked and not note:note='Inventario en reconciliación o sin confirmar; decisiones temporalmente deshabilitadas.'
+        self.conflict_note.setText(f'{pending} decisiones preparadas'+(' · '+note if note else ''))
     def remove(self):
-        if self.update_draining:return
+        if self.update_draining or self.command_context is not None:return
         p=self.selected()
         if not p:return
+        if p.id in self.pending_requests:
+            QMessageBox.warning(self,APP,'Hay una solicitud compartida pendiente; quitar el perfil no la cancelaría.');return
         if QMessageBox.question(self,APP,'¿Quitar este perfil de este ordenador? No se eliminará ningún archivo de la NAS ni del origen.')!=QMessageBox.StandardButton.Yes:return
         if not self.stop_worker(p):return
         self.profiles.remove(p);self.snapshots.pop(p.id,None);self.persist();self.populate()
     def import_profile(self):
-        if self.update_draining:return
+        if self.update_draining or self.command_context is not None:return
         f,_=QFileDialog.getOpenFileName(self,'Importar perfil','','Perfiles JSON (*.json)')
         if not f:return
         try:
@@ -970,6 +1093,12 @@ class MainWindow(QMainWindow):
         self.history_note.setText(f'{len(self.nas_only_records(d))} registros solo NAS (último escaneo completo) · {min(1000,len(selected))} de {len(selected)} coincidencias · {len(rows)} rutas con registro de verificación. Incluye las que ya no están en el origen. Los registros reflejan la última verificación, no una auditoría instantánea.')
     def render_errors(self):
         d=self.snapshots.get(self.current_id,{})
+        historical=not bool(d.get('source_inventory_complete')) or bool(d.get('inventory_reconciling'))
+        rows=conflict_rows(d)
+        if historical and self.conflict_tree.profile==self.current_id and not rows:
+            rows=list(self.conflict_tree.rows.values())
+        self.conflict_tree.set_rows(self.current_id,rows,locked=historical or self.current_id in self.pending_requests or self.update_draining)
+        self.refresh_conflict_controls()
         err=d.get('errors',[])+[f"{r['rel']}: {r['detail']}" for r in d.get('rows',[]) if r.get('state') in ('Error','Conflicto respaldado')]
         content='\n'.join(err) or 'Sin avisos en el último escaneo.'
         if self.errors.toPlainText()!=content:self.errors.setPlainText(content)
@@ -983,7 +1112,7 @@ class MainWindow(QMainWindow):
     def show_window(self):self.showNormal();self.raise_();self.activateWindow()
     def closeEvent(self,event:QCloseEvent):
         self.save_layout()
-        if self.closing:event.accept()
+        if self.closing:self.request_timer.stop();event.accept()
         elif not self.tray.isVisible():
             self.quit(); event.accept() if self.closing else event.ignore()
         else:
@@ -991,6 +1120,8 @@ class MainWindow(QMainWindow):
             self.hide();event.ignore()
     def quit(self):
         if self.closing or self.update_draining:return
+        if self.command_context is not None:
+            QMessageBox.information(self,APP,'Hay una solicitud de almacenamiento en curso. Espera a que termine antes de salir.');return
         if any(w.thread.is_alive() and not w.paused.is_set() for w in self.workers.values()):
             if QMessageBox.question(self,APP,'¿Salir? Los respaldos se detendrán y se reanudarán la próxima vez que abras la aplicación.')!=QMessageBox.StandardButton.Yes:return
         self.save_layout();self.closing=True

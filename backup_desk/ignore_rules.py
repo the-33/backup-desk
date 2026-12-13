@@ -5,6 +5,7 @@ file in a directory ignored by Git. No rule overrides reserved paths or links.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import re
 from pathlib import Path
 from pathspec import GitIgnoreSpec, PathSpec
 from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
@@ -20,7 +21,8 @@ def compile_backup(text):
         raise ValueError('El .bckignore contiene un carácter NUL')
     # PathSpec, not GitIgnoreSpec: the last matching Backup Desk rule wins,
     # including negations within a previously excluded parent directory.
-    return PathSpec.from_lines(GitIgnoreSpecPattern, text.splitlines(), backend='simple')
+    try: return PathSpec.from_lines(GitIgnoreSpecPattern, text.splitlines(), backend='simple')
+    except re.error as ex: raise ValueError(f'Patrón .bckignore no válido: {ex}') from ex
 
 
 def read_rule_file(path: Path):
