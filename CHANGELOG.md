@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1 — Shared request confirmation and consistent table UX
+
+- Separate request submission, registration, reconciliation and published-inventory confirmation. Retain the immutable inbox entry until the writer has published the matching inventory; recover this boundary after interrupted publication. Serialize shared requests with an independent short submission lock and reject decisions from obsolete inventory rows.
+- Wake an idle writer on remote requests without waiting for source changes or the periodic full reconciliation. Observe shared request state independently of the UI thread, retain pending policy/decision intent locally and show it on both clients. Prevent further edits until confirmation; show pending policy values read-only and preserve the selected action while it is being applied.
+- Unify row selection and last-current-cell outlines across tables. Clear selection and current index only when clicking blank table space, retain the last-current marker on outside clicks. Add conflict header select-all and folder expand/collapse-all controls; paint disabled action combos with a muted palette.
+- Poll remote inventory more frequently with bounded asynchronous reads. Retry transient EINVAL/EBADF on the writer's project marker read with a fresh descriptor and revalidated lease; never interpret an uncertain missing marker as permission to initialize it.
+- Add regression tests for idle request wakeup, competing requests, publication interruption, obsolete decisions, visible pending states, selection and transient metadata reads. Windows/Qt and two-client SMB acceptance remain required before release. Upgrade all test clients together; the 1.5.0 draft must not be published.
+
 ## 1.5.0 — Storage-independent lifecycle management
 
 - Complete the release integration of stages A–D and 1.4.10. Reclaim a verified redundant move copy only after committing the new manifest and history; recover cleanup after interrupted unlink. Remove known matching partial prefixes and their hints, retaining mismatches. Remove only empty destination ancestors absent from the source.

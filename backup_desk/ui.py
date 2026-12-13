@@ -21,6 +21,8 @@ from .migration import migrate_local
 from .policy import Policy
 from . import requests as project_requests
 from .conflict_ui import ConflictTree, PolicyEditor, conflict_rows
+from .table_ui import TableSelectionGuard, NativeRowDelegate, native_row_selection, blend_color, contrast_text
+from .telemetry import PollSlot
 
 
 def dt(t): return time.strftime('%d/%m/%Y %H:%M:%S',time.localtime(t)) if t else '—'
@@ -161,91 +163,6 @@ class Worker:
         self.thread=threading.Thread(target=self.engine.run,name=f'backup-{p.id[:8]}',daemon=True); self.thread.start()
 
 
-# Native Fusion selection and a global outside-click guard. Clear the active
-# row selection, retaining the current index as a visual reference.
-class TableSelectionGuard(QObject):
-    def __init__(self,view):
-        super().__init__(view)
-        # Do not keep the view alive through its child event filter. Qt can
-        # dispatch application events while Python wrappers are being torn down.
-        self._view_ref=weakref.ref(view)
-        view.destroyed.connect(self.detach)
-        QApplication.instance().installEventFilter(self)
-
-    def repaint(self,*_):
-        ref=getattr(self,'_view_ref',None);view=ref() if ref else None
-        if view is not None and isValid(view):
-            viewport=view.viewport()
-            if viewport is not None and isValid(viewport):viewport.update()
-
-    def detach(self):
-        self._view_ref=None
-        app=QApplication.instance()
-        if app is not None and isValid(app) and isValid(self):
-            app.removeEventFilter(self)
-
-    def eventFilter(self,watched,event):
-        kind=event.type()
-        if kind not in (QEvent.Type.MouseButtonPress,QEvent.Type.NonClientAreaMouseButtonPress,
-                        QEvent.Type.ApplicationDeactivate,QEvent.Type.ApplicationStateChange,
-                        QEvent.Type.WindowDeactivate):
-            return False
-        ref=getattr(self,'_view_ref',None)
-        view=ref() if ref is not None else None
-        if view is None or not isValid(self) or not isValid(view):
-            return False
-        viewport=view.viewport()
-        if viewport is None or not isValid(viewport) or view.selectionModel() is None:return False
-        if kind in (QEvent.Type.MouseButtonPress,QEvent.Type.NonClientAreaMouseButtonPress):
-            inside=(kind==QEvent.Type.MouseButtonPress and watched == view.viewport() and view.indexAt(event.position().toPoint()).isValid())
-            # Embedded priority editors belong to the same table.
-            if isinstance(watched,QWidget) and view.viewport().isAncestorOf(watched) and watched != view.viewport():
-                inside=True
-            if not inside:
-                view.clearSelection();view.viewport().update()
-                if watched == view.viewport():return True
-        elif kind==QEvent.Type.ApplicationDeactivate or (kind==QEvent.Type.ApplicationStateChange and QApplication.applicationState()!=Qt.ApplicationState.ApplicationActive) or (kind==QEvent.Type.WindowDeactivate and watched == view.window()):
-            view.clearSelection();view.viewport().update()
-        return False
-
-
-def native_row_selection(view):
-    view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-    view._selection_guard=TableSelectionGuard(view)
-    view.selectionModel().currentChanged.connect(view._selection_guard.repaint)
-
-
-class NativeRowDelegate(QStyledItemDelegate):
-    """Native Fusion rendering with separate row, current and inactive accents."""
-    def cell_option(self,option,index):
-        cell=QStyleOptionViewItem(option);self.initStyleOption(cell,index)
-        view=self.parent();selected=bool(cell.state & QStyle.StateFlag.State_Selected)
-        current=view.currentIndex()==index if isinstance(view,QAbstractItemView) else False
-        if selected or current:
-            pal=QPalette(cell.palette)
-            base=pal.color(QPalette.ColorRole.AlternateBase if cell.features & QStyleOptionViewItem.ViewItemFeature.Alternate else QPalette.ColorRole.Base)
-            accent=pal.color(QPalette.ColorRole.Highlight)
-            color=blend_color(base,accent,1.0 if selected and current else .60 if selected else .30)
-            for group in (QPalette.ColorGroup.Active,QPalette.ColorGroup.Inactive,QPalette.ColorGroup.Disabled):
-                pal.setColor(group,QPalette.ColorRole.Highlight,color)
-                pal.setColor(group,QPalette.ColorRole.HighlightedText,contrast_text(color))
-            cell.palette=pal;cell.state |= QStyle.StateFlag.State_Selected
-            cell.state &= ~QStyle.StateFlag.State_HasFocus
-        return cell
-    def paint(self,painter,option,index):
-        cell=self.cell_option(option,index)
-        style=option.widget.style() if option.widget else QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem,cell,painter,option.widget)
-    def sizeHint(self,option,index):
-        hint=super().sizeHint(option,index)
-        if isinstance(self.parent(),QTreeWidget):
-            parent=index.parent()
-            height=28 if not parent.isValid() else 24 if not parent.parent().isValid() else 20
-            hint.setHeight(max(hint.height(),height))
-        return hint
-
-
 class ProgressDelegate(NativeRowDelegate):
     def paint(self,painter,option,index):
         value=index.data(Qt.ItemDataRole.UserRole)
@@ -260,6 +177,7 @@ class ProgressDelegate(NativeRowDelegate):
         bar.progress=max(0,min(1000,int(value*10)));bar.text=f'{value:.1f} %';bar.textVisible=True
         bar.textAlignment=Qt.AlignmentFlag.AlignCenter
         style.drawControl(QStyle.ControlElement.CE_ProgressBar,bar,painter,option.widget)
+        self.paint_reference(painter,option,index)
 
 
 def table(headers):
@@ -390,11 +308,6 @@ def fill_tree(tree,groups,profile,expanded,priorities=None,on_priority=None,sour
     finally:
         tree.setSortingEnabled(sorting);tree.blockSignals(False);tree.setUpdatesEnabled(True)
 
-def blend_color(a,b,weight):
-    """Blend RGB colours without transparency, so contrast is predictable."""
-    return QColor(*(round(x+(y-x)*weight) for x,y in zip(a.getRgb()[:3],b.getRgb()[:3])))
-
-
 def activity_colors(palette):
     accent=palette.color(QPalette.ColorRole.Highlight)
     neutral=palette.color(QPalette.ColorRole.Button)
@@ -489,7 +402,7 @@ def status_icon(state,palette):
 class MainWindow(QMainWindow):
     def __init__(self,profiles,tray_start=False):
         super().__init__();self.profiles=profiles;self.workers={};self.snapshots={};self.bridge=Bridge();self.bridge.update.connect(self.receive);self.closing=False;self.last_render=0;self.last_table=0;self.completion_notifications=CompletionNotifications(DATA/'notifications.json');self.current_id=None
-        self.command_context=None;self.command_thread=None;self.pending_requests={};self.request_poll_at=0.;self.request_notes={};self.bridge.project_command.connect(self.project_command_done)
+        self.command_context=None;self.command_thread=None;self.pending_requests={};self.request_payloads={};self.shared_requests={};self.request_slots={};self.request_health={};self.request_notes={};self.bridge.project_command.connect(self.project_command_done)
         self.restore_request_tracking()
         self.setWindowTitle(APP+" · "+__version__);self.setWindowIcon(icon());self.resize(1220,820);self.setMinimumSize(820,600)
         root=QWidget();self.setCentralWidget(root);base=QHBoxLayout(root);base.setContentsMargins(6,6,6,6);base.setSpacing(4)
@@ -500,6 +413,7 @@ class MainWindow(QMainWindow):
         self.list=QListWidget();self.list.setMinimumWidth(140);self.list.currentItemChanged.connect(self.select);sidebar.addWidget(self.list,1)
         for title,fn in [('Nuevo respaldo…',self.add),('Abrir respaldo existente…',self.attach_backup),('Editar perfil…',self.edit),('Importar perfil…',self.import_profile),('Exportar perfil…',self.export_profile),('Quitar perfil',self.remove)]:
             b=QPushButton(title);b.clicked.connect(fn);sidebar.addWidget(b)
+            if fn==self.edit:self.edit_button=b
         self.startup=QCheckBox('Iniciar con Windows');self.startup.setChecked(autostart_enabled());self.startup.toggled.connect(self.toggle_startup);sidebar.addWidget(self.startup)
         side=QLabel('El origen nunca se modifica. El destino sigue las políticas del perfil.');side.setWordWrap(True);sidebar.addWidget(side)
         right=QWidget();body=QVBoxLayout(right);body.setContentsMargins(4,5,4,5);body.setSpacing(5);self.main_split.addWidget(right);self.main_split.setStretchFactor(1,1);self.main_split.setSizes([210,1000]);self.main_split.setChildrenCollapsible(False)
@@ -516,6 +430,7 @@ class MainWindow(QMainWindow):
         self.phase.setMinimumWidth(0);summary_layout.addWidget(self.phase)
         self._phase_animation_key=None;self._phase_animation_start=time.monotonic()
         self.message=plain_label();self.message.setWordWrap(True);summary_layout.addWidget(self.message)
+        self.project_status=plain_label();self.project_status.setWordWrap(True);status_policy=self.project_status.sizePolicy();status_policy.setRetainSizeWhenHidden(True);self.project_status.setSizePolicy(status_policy);self.project_status.hide();summary_layout.addWidget(self.project_status)
         # Reserve the indicator's row even when idle, without showing a fake progress bar.
         self.activity=ActivityBar();self.activity.hide();summary_layout.addWidget(self.activity,0,Qt.AlignmentFlag.AlignLeft)
         summary_layout.addWidget(separator());self.paths=QLabel('');self.paths.setTextFormat(Qt.TextFormat.RichText);self.paths.setWordWrap(True);self.paths.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);summary_layout.addWidget(self.paths)
@@ -534,7 +449,7 @@ class MainWindow(QMainWindow):
         tl.addWidget(separator());self.current=QLabel('Sin transferencia activa');self.current.setTextFormat(Qt.TextFormat.RichText);self.current.setWordWrap(True);tl.addWidget(self.current);self.file_bar=QProgressBar();self.file_bar.setRange(0,1000);self.file_bar.setFormat('—');tl.addWidget(self.file_bar);tl.addStretch(1)
         self.transfer_split.addWidget(transfer);self.speed_graph=SpeedGraph();self.transfer_split.addWidget(self.speed_graph);self.transfer_split.setSizes([570,340]);self.transfer_split.setStretchFactor(0,2);self.transfer_split.setStretchFactor(1,1)
         self.tabs=QTabWidget();self.sections.addWidget(self.tabs);self.sections.setSizes([205,180,405]);self.sections.setStretchFactor(0,0);self.sections.setStretchFactor(1,0);self.sections.setStretchFactor(2,1)
-        overview=QWidget();ov=QVBoxLayout(overview);ov.setContentsMargins(3,3,3,3);self.groups=folder_tree();ov.addWidget(self.groups);self.states=QLabel('');self.states.setWordWrap(True);ov.addWidget(self.states);self.tabs.addTab(overview,'Carpetas')
+        overview=QWidget();ov=QVBoxLayout(overview);ov.setContentsMargins(3,3,3,3);self.groups=folder_tree();group_tools=QHBoxLayout();group_tools.addStretch(1);group_expand=QPushButton('Expandir todo');group_collapse=QPushButton('Contraer todo');group_tools.addWidget(group_expand);group_tools.addWidget(group_collapse);group_expand.clicked.connect(self.groups.expandAll);group_collapse.clicked.connect(self.groups.collapseAll);ov.addLayout(group_tools);ov.addWidget(self.groups);self.states=QLabel('');self.states.setWordWrap(True);ov.addWidget(self.states);self.tabs.addTab(overview,'Carpetas')
         files=QWidget();fl=QVBoxLayout(files);fl.setContentsMargins(3,3,3,3);filters=QHBoxLayout();self.search=QLineEdit();self.search.setPlaceholderText('Buscar ruta o nombre…');self.search.textChanged.connect(self.render_files);filters.addWidget(self.search,1);self.filter=QComboBox();self.filter.addItems(['Todos','Pendientes','Verificados','Conflictos','Solo NAS','Errores']);self.filter.currentTextChanged.connect(self.render_files);filters.addWidget(self.filter);fl.addLayout(filters);self.files=table(['Archivo','Tamaño','Estado','Detalle']);fl.addWidget(self.files);self.file_note=QLabel('');fl.addWidget(self.file_note);self.tabs.addTab(files,'Archivos')
         history=QWidget();hl=QVBoxLayout(history);hl.setContentsMargins(3,3,3,3);self.history_search=QLineEdit();self.history_search.setPlaceholderText('Buscar en los archivos respaldados…');self.history_search.textChanged.connect(self.render_history);hl.addWidget(self.history_search);self.history=table(['Archivo original','Tamaño','Verificado el','Equipo','Destino / SHA-256']);self.history.setColumnWidth(2,150);self.history.setColumnWidth(4,350);hl.addWidget(self.history);self.history_note=QLabel('');self.history_note.setWordWrap(True);hl.addWidget(self.history_note);self.tabs.addTab(history,'Inventario destino')
         issues=QWidget();il=QVBoxLayout(issues);il.setContentsMargins(3,3,3,3);self.issue_tabs=QTabWidget();il.addWidget(self.issue_tabs)
@@ -566,7 +481,7 @@ class MainWindow(QMainWindow):
         if geom is not None:self.restoreGeometry(geom)
         self.create_tray()
         self.timer=QTimer(self);self.timer.timeout.connect(self.render);self.timer.start(100)
-        self.request_timer=QTimer(self);self.request_timer.timeout.connect(self.poll_requests);self.request_timer.start(5000)
+        self.request_timer=QTimer(self);self.request_timer.timeout.connect(self.poll_requests);self.request_timer.start(1000)
         self.theme=QComboBox();self.theme.addItems(['Automático','Claro','Oscuro']);self.theme.setCurrentText(load_theme());self.theme.currentTextChanged.connect(self.change_theme);sidebar.addWidget(QLabel('Apariencia'));sidebar.addWidget(self.theme)
         b=QPushButton('Buscar actualizaciones');b.clicked.connect(self.manual_check);sidebar.addWidget(b)
         options=QPushButton('Opciones de actualización…');options.clicked.connect(self.update_settings);sidebar.addWidget(options)
@@ -859,9 +774,12 @@ class MainWindow(QMainWindow):
         if self.update_draining or self.command_context is not None:return
         p=self.selected()
         if not p:return
+        if self.project_busy(p.id):
+            self.show_pending_policy(p);return
         self.start_project_command('read_policy',p,lambda:project_requests.current_policy(p))
     def edit_loaded(self,p,info):
         if self.update_draining or p not in self.profiles:return
+        if self.project_busy(p.id):self.show_pending_policy(p);return
         d=ProfileDialog(self,p,info)
         if not d.exec():return
         try:new=self.unique(d.profile,p.id)
@@ -869,7 +787,7 @@ class MainWindow(QMainWindow):
         changed=info is not None and d.policy!=info[0]
         if changed and (new.identity!=p.identity or new.destination!=p.destination):
             QMessageBox.warning(self,APP,'Guarda primero el cambio de destino/origen y vuelve a editar su política compartida.');return
-        if (changed or new!=p) and p.id in self.pending_requests:
+        if (changed or new!=p) and self.project_busy(p.id):
             QMessageBox.warning(self,APP,'Hay una solicitud compartida pendiente de confirmar.');return
         if new!=p and not self.stop_worker(p):return
         if changed:
@@ -877,7 +795,7 @@ class MainWindow(QMainWindow):
             def submit():
                 if info[2]:return project_requests.enqueue(new,'policy',asdict(desired),info[1])
                 project_requests.initialize_policy(new,desired);return None
-            self.start_project_command('save_policy',p,submit,new);return
+            self.start_project_command('save_policy',p,submit,(new,asdict(desired),info[1]));return
         if new!=p:self.finish_edit(p,new)
     def finish_edit(self,p,new):
         self.profiles[self.profiles.index(p)]=new;self.snapshots.pop(p.id,None);self.persist();self.workers[new.id]=Worker(new,self.bridge);self.populate(new.id)
@@ -887,12 +805,14 @@ class MainWindow(QMainWindow):
         if not isinstance(stored,dict):return
         valid_ids={p.id for p in self.profiles}
         for pid,row in stored.items():
-            if pid not in valid_ids or not isinstance(row,list) or len(row)!=2:continue
-            ident,label=row
+            if pid not in valid_ids or not isinstance(row,list) or len(row) not in (2,3):continue
+            ident,label=row[:2]
             if not isinstance(ident,str) or len(ident)!=32 or any(c not in '0123456789abcdef' for c in ident) or label not in ('Política','Decisiones'):continue
-            self.pending_requests[pid]=(ident,label);self.request_notes[pid]=label+' pendiente de confirmación en el destino.'
+            self.pending_requests[pid]=(ident,label)
+            if len(row)==3 and isinstance(row[2],dict) and row[2].get('id')==ident:self.request_payloads[pid]=row[2]
+            self.request_notes[pid]=label+' pendiente de confirmación en el destino.'
     def save_request_tracking(self):
-        try: DATA.mkdir(parents=True,exist_ok=True);atomic_json(DATA/'project-requests.json',self.pending_requests)
+        try: DATA.mkdir(parents=True,exist_ok=True);atomic_json(DATA/'project-requests.json',{pid:[*entry,self.request_payloads.get(pid,{})] for pid,entry in self.pending_requests.items()})
         except OSError:logging.warning('No se pudo guardar seguimiento local de solicitudes',exc_info=True)
     def start_project_command(self,kind,p,fn,extra=None):
         if self.command_context is not None:return False
@@ -902,7 +822,7 @@ class MainWindow(QMainWindow):
             except Exception as ex: value=None;error=str(ex) or type(ex).__name__;logging.warning('Solicitud de respaldo: %s',error,exc_info=True)
             bridge.project_command.emit(value,error)
         self.command_thread=threading.Thread(target=run,daemon=True,name='backup-project-command');self.command_thread.start()
-        self.refresh_conflict_controls();return True
+        self.render_errors();return True
     def project_command_done(self,value,error):
         if self.command_context is None:return
         kind,p,extra=self.command_context;self.command_context=None;self.command_thread=None
@@ -914,52 +834,126 @@ class MainWindow(QMainWindow):
             else:self.finish_add(p)
         elif kind=='save_policy':
             if error:
+                self.request_notes[p.id]='No se pudo confirmar el cambio de configuración: '+error
                 if p.id not in self.workers:self.workers[p.id]=Worker(p,self.bridge)
                 QMessageBox.warning(self,APP,error)
             else:
-                if extra!=p:self.finish_edit(p,extra)
-                if value:self.pending_requests[p.id]=(value,'Política');self.request_notes[p.id]='Política enviada. Se aplicará en el siguiente escaneo seguro.'
+                new,desired,revision=extra
+                if new!=p:self.finish_edit(p,new)
+                if value:
+                    self.pending_requests[p.id]=(value,'Política');self.request_payloads[p.id]={'id':value,'kind':'policy','payload':desired,'revision':revision,'stage':'queued'}
+                    self.request_notes[p.id]='Política enviada; esperando reconciliación.'
                 else:self.request_notes[p.id]='Política inicial guardada.'
         elif kind=='decisions':
-            if error:QMessageBox.warning(self,APP,error)
+            if error:self.request_notes[p.id]='No se pudo confirmar el envío: '+error;QMessageBox.warning(self,APP,error)
             else:
-                self.conflict_tree.submitted(extra,p.id)
-                self.pending_requests[p.id]=(value,'Decisiones');self.request_notes[p.id]='Decisiones enviadas. No se retiran los conflictos hasta confirmar su resolución.'
-        elif kind=='receipt':
-            if value is not None and not error:
-                self.pending_requests.pop(p.id,None);self.request_notes[p.id]=str(value.get('message','Solicitud recibida'))
-                if not value.get('ok'):QMessageBox.warning(self,APP,self.request_notes[p.id])
-            elif error:self.request_notes[p.id]='Solicitud pendiente; no se pudo consultar la confirmación: '+error
-        if kind in ('save_policy','decisions','receipt'):self.save_request_tracking()
-        self.render_errors()
+                self.pending_requests[p.id]=(value,'Decisiones');self.request_payloads[p.id]={'id':value,'kind':'decisions','payload':extra,'revision':extra[0]['revision'],'stage':'queued'}
+                self.conflict_tree.submitted(extra,p.id);self.request_notes[p.id]='Decisiones enviadas; esperando reconciliación.'
+        if kind in ('save_policy','decisions') and not error:
+            w=self.workers.get(p.id)
+            if w:w.engine.wake_reconciliation.set()
+            self.save_request_tracking()
+        self.poll_requests();self.render_errors()
+    def project_busy(self,pid):
+        return bool(pid in self.pending_requests or self.shared_requests.get(pid))
+    def active_project_requests(self,pid):
+        shared=dict(self.shared_requests.get(pid,{}))
+        local=self.request_payloads.get(pid)
+        if local:shared.setdefault(local['id'],local)
+        return list(shared.values())
+    def show_pending_policy(self,p):
+        requests=self.active_project_requests(p.id)
+        desired=next((x.get('payload') for x in requests if x.get('kind')=='policy'),None)
+        raw=desired or self.snapshots.get(p.id,{}).get('policy')
+        if not isinstance(raw,dict):
+            QMessageBox.information(self,APP,'Hay una solicitud compartida pendiente; espera al inventario confirmado.');return
+        try:policy=Policy(**raw).validate()
+        except (ValueError,TypeError):return
+        dialog=QDialog(self);dialog.setWindowTitle('Configuración pendiente de reconciliación');dialog.resize(720,460)
+        layout=QVBoxLayout(dialog);note=plain_label('Configuración solicitada (todavía no confirmada).' if desired else 'Configuración de solo lectura durante la ejecución de decisiones.');note.setWordWrap(True);layout.addWidget(note)
+        editor=PolicyEditor(policy);editor.setEnabled(False);layout.addWidget(editor)
+        b=QPushButton('Cerrar');b.clicked.connect(dialog.accept);layout.addWidget(b)
+        timer=QTimer(dialog)
+        def refresh_note():
+            if not self.project_busy(p.id):note.setText('Solicitud terminada. Cierra y vuelve a abrir para editar los valores confirmados.');timer.stop()
+            elif self.request_health.get(p.id) is False:note.setText('Solicitud pendiente; no se puede confirmar la comunicación con el destino. Los cambios siguen bloqueados.')
+        timer.timeout.connect(refresh_note);timer.start(500);dialog.exec();timer.stop()
     def poll_requests(self):
-        if self.update_draining or self.command_context is not None or not self.pending_requests:return
-        profiles=[p for p in self.profiles if p.id in self.pending_requests]
-        if not profiles:return
-        index=int(self.request_poll_at)%len(profiles);self.request_poll_at+=1
-        p=profiles[index];ident,_=self.pending_requests[p.id]
-        self.start_project_command('receipt',p,lambda:project_requests.result_for(p,ident))
+        if self.update_draining:return
+        changed=False
+        for p in self.profiles:
+            pid=p.id;known=self.shared_requests.get(pid,{})
+            ids=set(known)
+            if pid in self.pending_requests:ids.add(self.pending_requests[pid][0])
+            ids=tuple(sorted(ids));slot=self.request_slots.setdefault(pid,PollSlot())
+            obs=slot.poll((str(p.destination),p.identity,ids),lambda p=p,ids=ids:project_requests.monitor(p,ids),1 if ids else 3,10)
+            if not isinstance(obs.value,dict) or obs.error:
+                if obs.error:
+                    changed|=self.request_health.get(pid) is not False;self.request_health[pid]=False
+                if obs.error and self.project_busy(pid):
+                    note='Solicitud pendiente; no se ha podido confirmar el estado compartido. Se reintentará.'
+                    changed|=self.request_notes.get(pid)!=note;self.request_notes[pid]=note
+                continue
+            changed|=self.request_health.get(pid) is not True;self.request_health[pid]=True
+            active={v['id']:v for v in obs.value['active']};receipts=obs.value['receipts'];updated={**known,**active}
+            local=self.request_payloads.get(pid)
+            if local and local['id'] not in updated:updated[local['id']]=local
+            snap=self.snapshots.get(pid,{})
+            for ident in set(updated)|set(ids):
+                if ident in active:continue
+                receipt=receipts.get(ident)
+                legacy=bool(receipt and 'stage' not in receipt and snap.get('source_inventory_complete') and not snap.get('inventory_reconciling') and snap.get('inventory_time',0)>=receipt.get('time',0) and (not snap.get('shared') or snap.get('inventory_read_ok')))
+                if not legacy and not project_requests.confirmed_in_inventory(snap,receipt,updated.get(ident),obs.value.get('revision')):
+                    continue
+                updated.pop(ident,None)
+                if self.pending_requests.get(pid,(None,))[0]==ident:
+                    self.pending_requests.pop(pid,None);self.request_payloads.pop(pid,None);self.save_request_tracking()
+                self.request_notes[pid]=('Acuse de versión anterior; consulta el inventario reconciliado.' if legacy else receipt['message']);changed=True
+            if known!=updated:changed=True;self.shared_requests[pid]=updated
+        if changed:self.render_errors()
+        else:self.refresh_conflict_controls()
     def submit_conflicts(self):
         p=self.selected();rows=self.conflict_tree.decisions()
-        if not p or not rows or self.update_draining or self.command_context is not None or p.id in self.pending_requests:return
+        if not p or not rows or self.conflict_tree.locked or self.update_draining or self.command_context is not None or self.project_busy(p.id):return
         if QMessageBox.question(self,APP,f'¿Enviar {len(rows)} decisiones? Se revalidarán con el origen y la política actual antes de modificar el destino.',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
         revisions={r.get('revision') for r in rows}
         if len(revisions)!=1:QMessageBox.warning(self,APP,'Revisiones incompatibles; actualiza el inventario.');return
+        if self.project_busy(p.id) or self.conflict_tree.locked:return
         revision=revisions.pop();self.start_project_command('decisions',p,lambda:project_requests.enqueue(p,'decisions',rows,revision),rows)
     def refresh_conflict_controls(self):
         tree=self.conflict_tree;pending=len(tree.decisions());rows=list(tree.rows.values());manual=sum(bool(r.get('editable')) for r in rows)
         self.conflict_count.setText(f'{len(rows)} conflictos · {manual} manuales · {len(rows)-manual} automáticos / revisión')
-        busy=self.command_context is not None or self.current_id in self.pending_requests or self.update_draining
-        self.apply_conflicts.setEnabled(bool(pending and not busy and not tree.locked));self.reset_conflicts.setEnabled(bool(pending and not busy))
+        busy=self.command_context is not None or self.project_busy(self.current_id) or self.update_draining
+        self.apply_conflicts.setEnabled(bool(pending and not busy and not tree.locked));self.reset_conflicts.setEnabled(bool(pending and not busy and not tree.locked))
         note=self.request_notes.get(self.current_id,'')
-        if self.command_context is not None and self.command_context[1].id==self.current_id and self.command_context[0]!='receipt':note='Consultando / registrando solicitud de almacenamiento…'
+        active=self.active_project_requests(self.current_id)
+        if active:
+            policy=any(x.get('kind')=='policy' for x in active)
+            registered=any(x.get('stage') in ('registered','reconciled') for x in active)
+            if all(x.get('stage')=='reconciled' for x in active):note='Reconciliación registrada · sincronizando inventario'
+            elif registered:note='Aplicando configuración compartida' if policy else 'Ejecutando decisiones'
+            else:
+                note='Configuración enviada' if policy else 'Decisiones enviadas'
+                d=self.snapshots.get(self.current_id,{})
+                if d.get('current'):note+=' · esperando el final del archivo en curso'
+                elif not d.get('source') and not d.get('remote_active'):note+=' · esperando un escritor con el origen conectado'
+            note+=' · esperando inventario confirmado.'
+            if self.request_health.get(self.current_id) is False:note+=' · comunicación con destino pendiente; reintentando.'
+        elif self.project_busy(self.current_id):note='Solicitud pendiente de confirmación; acciones bloqueadas.'
+        if self.command_context is not None and self.command_context[1].id==self.current_id:
+            note={'read_policy':'Consultando configuración…','save_policy':'Enviando configuración…','decisions':'Enviando decisiones…','create':'Creando respaldo…'}.get(self.command_context[0],note)
+        elif self.request_health.get(self.current_id) is False:note='No se ha podido confirmar la bandeja compartida; reintentando. Acciones bloqueadas.'
         elif tree.locked and not note:note='Inventario en reconciliación o sin confirmar; decisiones temporalmente deshabilitadas.'
-        self.conflict_note.setText(f'{pending} decisiones preparadas'+(' · '+note if note else ''))
+        self.conflict_note.setText((note if busy and note else f'{pending} decisiones preparadas'+(' · '+note if note else '')))
+        self.project_status.setText(('● '+note) if busy and note else '')
+        self.project_status.setVisible(bool(busy and note))
+        self.edit_button.setEnabled(self.current_id is not None and self.command_context is None and not self.update_draining)
+        self.edit_button.setText('Ver configuración pendiente…' if self.project_busy(self.current_id) else 'Editar perfil…')
     def remove(self):
         if self.update_draining or self.command_context is not None:return
         p=self.selected()
         if not p:return
-        if p.id in self.pending_requests:
+        if self.project_busy(p.id):
             QMessageBox.warning(self,APP,'Hay una solicitud compartida pendiente; quitar el perfil no la cancelaría.');return
         if QMessageBox.question(self,APP,'¿Quitar este perfil de este ordenador? No se eliminará ningún archivo de la NAS ni del origen.')!=QMessageBox.StandardButton.Yes:return
         if not self.stop_worker(p):return
@@ -1031,6 +1025,7 @@ class MainWindow(QMainWindow):
         self.paths.setText(f"<b>Origen en este equipo:</b> {escape(local)}<br><b>Destino:</b> {escape(str(p.destination if p else '—'))}")
         self.pause.setText('Reanudar' if w and (w.paused.is_set() or w.stop.is_set()) else 'Pausar')
         phase=d.get('phase','Conectando' if p else 'Crea un perfil para empezar')
+        if phase=='Esperando bloqueo de la NAS' and d.get('local_phase')=='Esperando disco':phase='Esperando disco · destino ocupado'
         active=bool(p and not d.get('stale') and (phase.startswith(('Conectando','Esperando NAS','Esperando bloqueo','Escaneando','Preparado','Esperando estabilidad','Actividad remota','Leyendo','Verificando','Comprobando','Copiando','Guardando','Publicando','Registrando','Abriendo','Reparando','Pendientes / esperando'))))
         # NAS waits can legitimately be marked stale; distinguish the local
         # retry operation from any old remote transfer.
@@ -1061,6 +1056,7 @@ class MainWindow(QMainWindow):
         else:
             self.current.setText('<b>Último archivo registrado:</b> '+escape(str(current.get('file','')))+' (sin actividad confirmada)' if current else 'Sin transferencia activa');self.file_bar.setValue(0);self.file_bar.setFormat('—')
         self.render_tray()
+        self.refresh_conflict_controls()
         self.states.setText('  ·  '.join(f'{k}: {v}' for k,v in sorted(d.get('states',{}).items())));self.footer.setText(f"{'NAS · actividad reciente de otro equipo' if d.get('remote_active') else 'NAS · actividad anunciada sin confirmar' if d.get('remote_reported') else 'NAS · último estado registrado' if d.get('shared') and d.get('nas_online') else 'Sin actualización actual' if d.get('stale') else 'Estado local'} · Equipo: {d.get('host','—')} · Último escaneo: {dt(d.get('scan_time'))} · Inventario: {dt(d.get('inventory_time',d.get('time')))} · Heartbeat: {dt(d.get('heartbeat_time'))} · Conflictos: {d.get('conflicts',0)}")
         diagnostics=[]
         for channel,info in d.get('monitor_reads',{}).items():
@@ -1071,7 +1067,7 @@ class MainWindow(QMainWindow):
             self.last_table=time.monotonic();self.render_groups(d)
             if self.tabs.currentIndex()==1:self.render_files()
             elif self.tabs.currentIndex()==2:self.render_history()
-            elif self.tabs.currentIndex()==3:self.render_errors()
+            if self.tabs.currentIndex()==3 or self.project_busy(self.current_id):self.render_errors()
     def render_files(self,*_):
         d=self.snapshots.get(self.current_id,{}) ; rows=list(d.get('rows',[]));q=self.search.text().casefold();f=self.filter.currentText()
         rows.extend({'rel':r['rel'],'size':(r.get('source') or [0])[0],'state':'Solo NAS','detail':'No presente en el último escaneo completo del origen · registro de verificación previo: '+str(r.get('target',''))} for r in self.nas_only_records(d))
@@ -1093,11 +1089,20 @@ class MainWindow(QMainWindow):
         self.history_note.setText(f'{len(self.nas_only_records(d))} registros solo NAS (último escaneo completo) · {min(1000,len(selected))} de {len(selected)} coincidencias · {len(rows)} rutas con registro de verificación. Incluye las que ya no están en el origen. Los registros reflejan la última verificación, no una auditoría instantánea.')
     def render_errors(self):
         d=self.snapshots.get(self.current_id,{})
-        historical=not bool(d.get('source_inventory_complete')) or bool(d.get('inventory_reconciling'))
+        historical=(not bool(d.get('source_inventory_complete')) or bool(d.get('inventory_reconciling')) or
+                    bool(d.get('shared') and (not d.get('inventory_read_ok') or d.get('remote_reported') and d.get('inventory_lagging'))) or d.get('nas_online') is False)
         rows=conflict_rows(d)
         if historical and self.conflict_tree.profile==self.current_id and not rows:
             rows=list(self.conflict_tree.rows.values())
-        self.conflict_tree.set_rows(self.current_id,rows,locked=historical or self.current_id in self.pending_requests or self.update_draining)
+        active=self.active_project_requests(self.current_id)
+        if self.command_context and self.command_context[1].id==self.current_id and self.command_context[0]=='decisions':
+            active=[*active,{'kind':'decisions','payload':self.command_context[2],'stage':'sending'}]
+        if self.command_context and self.command_context[1].id==self.current_id and self.command_context[0]=='save_policy':
+            active=[*active,{'kind':'policy','payload':self.command_context[2][1],'stage':'sending'}]
+        rows=project_requests.overlay_conflicts(rows,active)
+        locked=historical or self.project_busy(self.current_id) or self.request_health.get(self.current_id) is False or self.command_context is not None or self.update_draining
+        self.conflict_tree.set_rows(self.current_id,rows,locked=locked)
+        self.conflict_tree.set_locked(locked)
         self.refresh_conflict_controls()
         err=d.get('errors',[])+[f"{r['rel']}: {r['detail']}" for r in d.get('rows',[]) if r.get('state') in ('Error','Conflicto respaldado')]
         content='\n'.join(err) or 'Sin avisos en el último escaneo.'
@@ -1173,12 +1178,6 @@ def windows_accent():
             return QColor(value&255,(value>>8)&255,(value>>16)&255)
         except (OSError,ValueError,TypeError):pass
     return QColor('#0078d4')
-
-def contrast_text(color):
-    def linear(x):
-        x=x/255;return x/12.92 if x<=.04045 else ((x+.055)/1.055)**2.4
-    lum=sum(a*linear(b) for a,b in zip((.2126,.7152,.0722),(color.red(),color.green(),color.blue())))
-    return QColor('#000000' if (lum+.05)/.05>=1.05/(lum+.05) else '#ffffff')
 
 def apply_theme(app,theme):
     dark=theme=='Oscuro'

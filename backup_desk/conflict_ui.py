@@ -1,21 +1,23 @@
 """Hierarchical discrepancy editor. The widgets only prepare shared requests."""
 from pathlib import PurePosixPath
 import time
-from PySide6.QtCore import Qt, Signal, QSignalBlocker, QItemSelectionModel
+from PySide6.QtCore import Qt, Signal, QSignalBlocker, QItemSelectionModel, QRect
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (QWidget,QTreeWidget,QTreeWidgetItem,QAbstractItemView,QHeaderView,
     QStyledItemDelegate,QStyleOptionComboBox,QStyle,QStyleOptionViewItem,QApplication,QComboBox,
     QVBoxLayout,QHBoxLayout,QFormLayout,QPlainTextEdit,QLabel,QPushButton,QCheckBox,QFileIconProvider,
-    QLineEdit)
+    QLineEdit,QStyleOptionButton,QAbstractItemDelegate)
 from .policy import Policy
 from .actions import allowed
 from .ignore_rules import compile_backup
 from .presentation import size
+from .table_ui import NativeRowDelegate, native_row_selection, blend_color
 
 ACTIONS={'pending':'Pendiente','keep':'Conservar','delete':'Eliminar','replace':'Sobrescribir',
          'keep_both':'Ambas versiones','mixed':'Varias acciones','review':'Revisión necesaria'}
 KINDS={'deleted':'Eliminado','modified':'Modificado','move':'Movimiento','unknown':'Sin clasificar'}
 STATES={'pending':'Pendiente','automatic':'Automático · pendiente','kept':'Conservado',
-        'requested':'Decisión registrada','blocked':'Bloqueado','review':'Por comprobar'}
+        'requested':'Decisión registrada','sending':'Enviando decisión…','queued':'Enviada · esperando escritor','applying':'Ejecutando decisión…','confirming':'Esperando inventario','policy_pending':'Aplicando configuración…','blocked':'Bloqueado','review':'Por comprobar'}
 ROLE=Qt.ItemDataRole.UserRole
 SORT=ROLE+1
 CHOICES=ROLE+2
@@ -55,17 +57,22 @@ class ConflictItem(QTreeWidgetItem):
         return a<b
 
 
-class ActionDelegate(QStyledItemDelegate):
+class ActionDelegate(NativeRowDelegate):
     """Paint a native combo for every action, allocate an editor only on demand."""
     def paint(self,painter,option,index):
-        cell=QStyleOptionViewItem(option); self.initStyleOption(cell,index); cell.text=''
+        cell=self.cell_option(option,index);cell.text=''
         style=option.widget.style() if option.widget else QApplication.style()
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem,cell,painter,option.widget)
         opt=QStyleOptionComboBox(); opt.rect=option.rect.adjusted(3,2,-3,-2); opt.palette=option.palette
         opt.state=QStyle.StateFlag.State_Enabled if index.data(CHOICES) else QStyle.StateFlag.State_None
+        if not index.data(CHOICES):
+            group=QPalette.ColorGroup.Disabled; roles=QPalette.ColorRole
+            opt.palette.setColor(group,roles.Button,blend_color(opt.palette.color(roles.Button),opt.palette.color(roles.Base),.55))
+            opt.palette.setCurrentColorGroup(group)
         opt.currentText=index.data(Qt.ItemDataRole.DisplayRole) or ''; opt.editable=False
         style.drawComplexControl(QStyle.ComplexControl.CC_ComboBox,opt,painter,option.widget)
         style.drawControl(QStyle.ControlElement.CE_ComboBoxLabel,opt,painter,option.widget)
+        self.paint_reference(painter,option,index)
     def sizeHint(self,option,index):
         hint=super().sizeHint(option,index); hint.setHeight(max(26,hint.height())); return hint
     def createEditor(self,parent,option,index):
@@ -87,21 +94,48 @@ class ActionDelegate(QStyledItemDelegate):
         if editor.currentData()!='mixed': self.parent().choose(index.siblingAtColumn(0).data(ROLE),editor.currentData())
 
 
+class ConflictHeader(QHeaderView):
+    toggle_all=Signal()
+    def __init__(self,parent=None):
+        super().__init__(Qt.Orientation.Horizontal,parent);self.check_state=Qt.CheckState.Unchecked;self._check_pressed=False
+        self.setSectionsClickable(True);self.setAccessibleName('Cabecera de conflictos; seleccionar todos junto a Nombre')
+    def check_rect(self,rect):
+        width=self.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth,None,self)
+        height=self.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorHeight,None,self)
+        return QRect(rect.x()+4,rect.y()+(rect.height()-height)//2,width,height)
+    def paintSection(self,painter,rect,logical):
+        super().paintSection(painter,rect,logical)
+        if logical==0:
+            opt=QStyleOptionButton();opt.initFrom(self);opt.rect=self.check_rect(rect)
+            opt.state|={Qt.CheckState.Unchecked:QStyle.StateFlag.State_Off,Qt.CheckState.PartiallyChecked:QStyle.StateFlag.State_NoChange,Qt.CheckState.Checked:QStyle.StateFlag.State_On}[self.check_state]
+            self.style().drawControl(QStyle.ControlElement.CE_CheckBox,opt,painter,self)
+    def hit(self,event):
+        return not self.isSectionHidden(0) and self.check_rect(QRect(self.sectionViewportPosition(0),0,self.sectionSize(0),self.height())).contains(event.position().toPoint())
+    def mousePressEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton and self.hit(event):self._check_pressed=True;event.accept();return
+        super().mousePressEvent(event)
+    def mouseReleaseEvent(self,event):
+        if self._check_pressed:
+            self._check_pressed=False
+            if self.hit(event):self.toggle_all.emit()
+            event.accept();return
+        super().mouseReleaseEvent(event)
+
+
 class ConflictTree(QTreeWidget):
     changed=Signal()
     def __init__(self,parent=None):
         super().__init__(parent); self.setColumnCount(7)
-        self.setHeaderLabels(['Nombre','Modificación','Tipo','Tamaño','Conflicto','Estado','Acción'])
+        self.setHeader(ConflictHeader(self));self.setHeaderLabels(['      Nombre','Modificación','Tipo','Tamaño','Conflicto','Estado','Acción'])
         self.setAlternatingRowColors(True);self.setUniformRowHeights(True)
-        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        native_row_selection(self,multiple=True);self.setItemDelegate(NativeRowDelegate(self))
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setItemDelegateForColumn(COL_ACTION,ActionDelegate(self)); self.setSortingEnabled(True)
         self.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive);self.header().setSectionsMovable(True)
         self.header().setStretchLastSection(False);self.sortItems(0,Qt.SortOrder.AscendingOrder)
         for i,w in enumerate((255,145,75,90,110,155,165)):self.setColumnWidth(i,w)
         self.rows={}; self.items={}; self.children_by_folder={}; self.staged={}; self.profile=None;self.cache=None;self.locked=False;self._press=None;self.saved_views={}
-        self.itemSelectionChanged.connect(self.sync_checks);self.itemChanged.connect(self.check_changed)
+        self.itemSelectionChanged.connect(self.sync_checks);self.itemChanged.connect(self.check_changed);self.header().toggle_all.connect(self.toggle_all)
     def mousePressEvent(self,event):
         item=self.itemAt(event.position().toPoint()); col=self.columnAt(int(event.position().x()))
         self._press=None
@@ -135,21 +169,38 @@ class ConflictTree(QTreeWidget):
             item=self.currentItem()
             if item and item.data(COL_ACTION,CHOICES):self.editItem(item,COL_ACTION);return
         super().keyPressEvent(event)
+    def toggle_all(self):
+        selected=bool(self.items) and all(i.isSelected() for i in self.items.values())
+        with QSignalBlocker(self):
+            for item in self.items.values():item.setSelected(not selected)
+        self.sync_checks()
+    def set_locked(self,locked):
+        if self.locked==locked:return
+        self.locked=locked;self.cache=None;self.refresh_actions()
+        if locked and self.currentItem() is not None:
+            editor=self.indexWidget(self.indexFromItem(self.currentItem(),COL_ACTION))
+            if isinstance(editor,QComboBox):
+                editor.setEnabled(False);editor.hidePopup();self.closeEditor(editor,QAbstractItemDelegate.EndEditHint.RevertModelCache)
     def sync_checks(self):
         with QSignalBlocker(self):
             for item in self.items.values():
                 wanted=Qt.CheckState.Checked if item.isSelected() else Qt.CheckState.Unchecked
                 if item.checkState(0)!=wanted:item.setCheckState(0,wanted)
+        n=sum(i.isSelected() for i in self.items.values());header=self.header()
+        header.check_state=Qt.CheckState.Checked if n and n==len(self.items) else Qt.CheckState.PartiallyChecked if n else Qt.CheckState.Unchecked
+        header.viewport().update()
     def check_changed(self,item,col):
         if col==0:item.setSelected(item.checkState(0)==Qt.CheckState.Checked)
     def set_rows(self,profile,rows,locked=False):
         key=(profile,rows,locked)
         if key==self.cache:return
+        if self.cache is not None and key[:2]==self.cache[:2]:
+            self.set_locked(locked);self.cache=key;return
         if self.state()==QAbstractItemView.State.EditingState and profile==self.profile:return
         same=profile==self.profile
         def capture():
             return ({k for k,i in self.items.items() if k.startswith('D:') and i.isExpanded()},
-                    {i.data(0,ROLE) for i in self.selectedItems()},
+                    {k for k,i in self.items.items() if i.isSelected()},
                     self.currentItem().data(0,ROLE) if self.currentItem() else None,
                     (self.verticalScrollBar().value(),self.horizontalScrollBar().value()),dict(self.staged))
         if same:
@@ -195,7 +246,7 @@ class ConflictTree(QTreeWidget):
         with QSignalBlocker(self):
             for key,item in self.items.items():
                 rows=[self.rows[x] for x in self.descendants(key)];editable=[r for r in rows if r.get('editable')]
-                vals={self.staged.get(row_key(r),r.get('action','pending')) for r in rows}
+                vals={r.get('action','pending') if r.get('_request_overlay') else self.staged.get(row_key(r),r.get('action','pending')) for r in rows}
                 action=next(iter(vals)) if len(vals)==1 else 'mixed'
                 choices=[]
                 if editable and not self.locked:
@@ -205,7 +256,7 @@ class ConflictTree(QTreeWidget):
                 item.setFlags(flags|Qt.ItemFlag.ItemIsEditable if choices else flags&~Qt.ItemFlag.ItemIsEditable)
     def choose(self,key,action):
         if self.locked or key not in self.items:return
-        selected=[i.data(0,ROLE) for i in self.selectedItems()]
+        selected=[k for k,i in self.items.items() if i.isSelected()]
         if key not in selected:selected=[key]
         for leaf in {x for k in selected for x in self.descendants(k)}:
             row=self.rows[leaf]

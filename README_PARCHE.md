@@ -1,21 +1,45 @@
-# Backup Desk 1.5.0 — Fase E / candidato a release
+# Backup Desk 1.5.1 — Parche de validación
 
-Base obligatoria: 1.5.0-d, aplicada y validada en CI. Este parche incremental cambia la versión interna de 1.4.10 a 1.5.0 e integra la revisión final de reconciliación y limpieza. No contiene binarios; extraer en la raíz del proyecto.
+Base: 1.5.0, commit validado `3c49a1d`. ZIP incremental con raíz directa. No hay nuevas dependencias.
 
-## Cambios finales
-- Los movimientos únicos por SHA-256 se recuperan mediante intención persistente. Si la ruta nueva ya contiene una copia idéntica (duplicado publicado por versiones anteriores), se desplaza la copia redundante, se confirma el nuevo manifiesto y el historial, y solo entonces se retira la copia redundante comprobada. Tras una interrupción de limpieza se revalida el destino y el historial; si el destino no coincide, se conserva la copia recuperable y se bloquea la operación.
-- Parciales de rutas implicadas: solo se retiran los que coinciden byte a byte con un prefijo del archivo verificado; se mantienen parciales distintos o desconocidos. No se realiza un barrido global de parciales. Se retiran únicamente los directorios antecesores vacíos que ya no existen en el origen, nunca directorios con otros archivos ni directorios aún presentes en origen.
-- Los cambios exclusivamente de mayúsculas/minúsculas se marcan para revisión, evitando una segunda publicación con la misma clave de manifiesto. No se automatizan esos renombrados en esta versión, ni movimientos ambiguos. Las eliminaciones con historiales antiguos insuficientemente acreditados siguen bloqueadas, y los originales desplazados sin hash histórico se conservan en recuperación. No borrar manualmente los metadatos ni sus copias de recuperación.
-- Documentación actualizada: políticas compartidas, exclusiones, decisiones de observadores, migración de protocolo y limitaciones de seguridad. Se conserva la independencia de transporte y de almacenamiento de 1.4.10.
+## Cambios
 
-## Validación
-- 250 pruebas superadas y 2 omitidas por plataforma (Qt y Win32) en Linux sobre el proyecto reconstruido con los ZIP anteriores. Seis nuevas pruebas de motor respecto a fase D: parcial incompatible, recuperación tras retirar duplicado, cambio de capitalización, destino cambiado después de commit, directorio aún presente y escenario conjunto de migración/movimiento/eliminación/exclusión/solicitud de política. Dos pruebas existentes se adaptan a la nueva limpieza segura.
-- `compileall` y `git diff --check` correctos. No se ha ejecutado Windows/Qt ni la NAS real en este entorno. El CI de fase D fue confirmado por el usuario; el candidato final aún debe superar Windows/CI.
-- No hay dependencias nuevas respecto a fase D. La release 1.5.0 incorpora pathspec 1.1.1 (MPL-2.0), ya añadido en fase A. La auditoría de distribución debe revisar su licencia y fuente correspondiente, además de los binarios y demás avisos habituales.
+- Peticiones compartidas: encolada → registrada → reconciliada → inventario publicado. El acuse inicial no desbloquea acciones. El escritor conserva el archivo de solicitud hasta publicar una confirmación reconciliada. Un fallo en la publicación conserva la solicitud para recuperar la confirmación.
+- Un único envío compartido pendiente por perfil. La cola se consulta durante reposo y entre archivos, sin interrumpir una transferencia en curso. El estado de la bandeja se consulta fuera del hilo Qt con un único trabajo por perfil.
+- Política solicitada visible en solo lectura en ambos equipos hasta confirmación. Acciones solicitadas visibles y deshabilitadas con estados explícitos. Las solicitudes se revalidan con origen, revisión de política y manifiesto; no son autorizaciones directas de borrado.
+- Estilo de selección compartido, marcador inactivo con borde y tinte, clic en espacio vacío borra selección e índice actual. Cabecera de conflictos con casilla de seleccionar todo, incluso ramas contraídas; expansión/contracción global también en Carpetas.
+- Inventario remoto con intervalo de consulta de 2 s (si no hay una consulta en curso). Lectura transitoria de project.json: hasta 3 intentos con descriptor nuevo y comprobaciones de identidad y lease. No se suprimen errores persistentes ni se cambia SMB.
 
-## Aplicación y publicación
-1. Extraer sobre fase D y ejecutar `python -X faulthandler -m pytest -q` en el entorno habitual.
-2. Revisar, hacer commit y push; comprobar CI de main.
-3. Antes de publicar, probar un respaldo aislado con archivos sintéticos en Windows (preferiblemente ambos equipos), incluyendo movimiento, selección múltiple, política automática, exclusiones y una interrupción de red. No usar metraje como primera prueba de las operaciones destructivas.
-4. Solo con CI correcto, crear el tag anotado `v1.5.0`, compilar la release draft y auditar los artefactos. No publicar el borrador sin revisión de distribución.
-5. Actualizar todos los clientes del mismo proyecto antes de reanudarlo. Cerrar los clientes antiguos, conservar una copia independiente de los datos y usar las políticas conservadoras inicialmente. La primera política/decisión/movimiento puede migrar el marcador a schema 2; no revertirlo manualmente. Los clientes anteriores no deben escribir en un proyecto migrado. No borrar ni recrear el respaldo existente.
+## Aplicar
+
+Cerrar las dos instancias aisladas 1.5.0 antes de probar 1.5.1. No mezclar escritores/observadores de los dos candidatos en el mismo respaldo. No publicar el borrador v1.5.0 ni usar aún el candidato contra La Espiral.
+
+```powershell
+Set-Location C:\Projects\BackupDesk
+Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.5.1.zip" -DestinationPath . -Force
+.\.venv\Scripts\python.exe -X faulthandler -m pytest -q
+if ($LASTEXITCODE -ne 0) { throw "Pytest ha fallado: $LASTEXITCODE" }
+```
+
+```powershell
+git status --short
+git diff --check
+git add -A
+git diff --cached --stat
+git commit -m "fix: coordinate shared requests and unify table interaction"
+git push origin main
+gh run watch --exit-status
+```
+
+## Aceptación antes de publicar
+
+1. Reutilizar el perfil sintético NAS, con ambas instancias actualizadas al mismo candidato y políticas Preguntar. Crear dos archivos nuevos, verificar las copias y eliminarlos del origen.
+2. Enviar desde PC2 eliminar uno y conservar otro. Observar desde ambos equipos: acción seleccionada, estado de envío/revalidación, combos y botones bloqueados hasta confirmar inventario. Verificar los resultados físicos y que desaparezcan las filas resueltas en ambos.
+3. Con escritor al día y sin cambios en el origen, editar políticas desde PC2. Comprobar que ambos muestran los valores solicitados en solo lectura y que el escritor inicia reconciliación sin esperar el ciclo completo. Repetir desde PC1.
+4. Probar casilla cabecera, selección Ctrl/Shift, desplegables colectivos y ramas contraídas; clic fuera conserva solo marcador de la celda anterior, clic en hueco de la tabla borra todo. Expandir/contraer en Carpetas y Conflictos.
+5. Comprobar comportamiento ante una espera o interrupción usando solo material sintético. No forzar desbloqueo, no borrar metadatos. No se garantiza latencia fija ante una llamada SMB bloqueada.
+6. Revisar CI Windows/Qt, auditar nuevo borrador v1.5.1 y completar aceptación antes de publicación. El tag v1.5.0 se conserva sin publicar.
+
+## Límites
+
+El protocolo de archivo y verificación no cambia; no se ha probado físicamente la NAS ni ejecutado Qt en el entorno de preparación. El reintento de lectura trata el síntoma EINVAL/EBADF, no demuestra que la causa subyacente del servidor SMB esté corregida. Se mantiene la protección frente a movimientos ambiguos e historiales sin hashes suficientes.

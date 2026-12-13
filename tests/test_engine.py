@@ -1289,7 +1289,9 @@ def test_ui_decision_request_cannot_authorize_changed_source(project):
     ident=requests.enqueue(p,'decisions',[{**row,'action':'delete'}],row['revision'])
     put(src,'old.xml',b'new data');w.cycle()
     assert (p.destination/'old.xml').read_bytes()==b'abc'
-    assert requests.result_for(p,ident)['ok'] # accepted intent, not execution
+    receipt=requests.result_for(p,ident)
+    assert receipt['accepted'] and receipt['stage']=='reconciled' and not receipt['ok']
+    assert receipt['obsolete']==['old.xml'] # registration cannot be mistaken for execution
     assert not list((w.store.meta/'decisions').glob('*.json'))
 
 
@@ -1459,3 +1461,109 @@ def test_release_reconciles_legacy_project_then_applies_observer_policy(project,
     assert not (p.destination/'VIDEO/unused.xml').exists()
     assert (p.destination/'VIDEO/temporary.tmp').read_bytes()==b'auxiliary data'
     assert not second.last_snapshot['conflict_rows']
+
+
+# 1.5.1: shared request acknowledgement is distinct from confirmed inventory.
+def test_request_stays_locked_until_reconciled_inventory_is_published(project,monkeypatch):
+    from backup_desk import requests
+    src,_,p=project; f=put(src,'old.xml',b'abc'); w=new(p); ready(w); f.unlink(); w.cycle()
+    row=w.last_snapshot['conflict_rows'][0]; previous=read_json(w.store.snapshot)
+    ident=requests.enqueue(p,'decisions',[{**row,'action':'delete'}],row['revision'])
+    active=requests.monitor(p,[ident])['active']; assert active[0]['stage']=='queued'
+    original=w._write_telemetry
+    def fail_inventory(path,data):
+        if path==w.store.snapshot and ident in data.get('request_confirmations',{}):raise OSError('simulated publication interruption')
+        return original(path,data)
+    monkeypatch.setattr(w,'_write_telemetry',fail_inventory); w.cycle()
+    assert not (p.destination/'old.xml').exists()
+    receipt=requests.result_for(p,ident);assert receipt['stage']=='reconciled'
+    assert requests.pending(w.store) and requests.monitor(p,[ident])['active'][0]['stage']=='reconciled'
+    assert not requests.confirmed_in_inventory(previous,receipt,active[0])
+    with pytest.raises(ValueError,match='solicitud compartida'):
+        requests.enqueue(p,'decisions',[{**row,'action':'keep'}],row['revision'])
+    # A new writer may recover, publish the confirmation and remove the inbox.
+    other=new(replace(p,id='new-writer'));other.cycle()
+    snap=read_json(other.store.snapshot)
+    assert ident in snap['request_confirmations'] and not requests.pending(other.store)
+    assert requests.confirmed_in_inventory(snap,receipt,active[0])
+    with pytest.raises(ValueError,match='conflicto ya ha cambiado'):
+        requests.enqueue(p,'decisions',[{**row,'action':'keep'}],row['revision'])
+
+
+def test_queued_requests_are_visible_and_serialized(project):
+    from backup_desk import requests
+    from dataclasses import asdict
+    src,_,p=project;put(src,'a.xml',b'a');w=new(p);ready(w)
+    policy,rev,_=requests.current_policy(p);desired=asdict(replace(policy,deleted='keep'))
+    ident=requests.enqueue(p,'policy',desired,rev)
+    observed=requests.monitor(replace(p,id='observer'))['active']
+    assert observed[0]['id']==ident and observed[0]['payload']==desired
+    assert observed[0]['stage']=='queued' and requests.current_policy(p)[0]==policy
+    with pytest.raises(ValueError,match='solicitud compartida'):
+        requests.enqueue(p,'policy',asdict(replace(policy,deleted='delete')),rev)
+    w.cycle();assert requests.result_for(p,ident)['stage']=='reconciled'
+    assert not requests.monitor(p,[ident])['active']
+    assert requests.confirmed_in_inventory(read_json(w.store.snapshot),requests.result_for(p,ident),observed[0])
+
+
+def test_requested_actions_are_preserved_while_waiting_for_new_inventory(project):
+    from backup_desk import requests
+    src,_,p=project;f=put(src,'old.xml',b'abc');w=new(p);ready(w);f.unlink();w.cycle()
+    row=w.last_snapshot['conflict_rows'][0];wanted={**row,'action':'delete'}
+    req={'kind':'decisions','payload':[wanted],'stage':'queued'}
+    for stage,expected in [('sending','sending'),('queued','queued'),('registered','applying'),('reconciled','confirming')]:
+        req['stage']=stage;display=requests.overlay_conflicts([row],[req])[0]
+        assert display['action']=='delete' and display['state']==expected and row['action']=='pending'
+    # Do not overlay a new discrepancy with a different token.
+    assert requests.overlay_conflicts([{**row,'token':'a'*64}],[req])[0]['action']=='pending'
+    assert not requests.confirmed_in_inventory(w.last_snapshot,{'id':'x','stage':'registered'},req)
+
+
+def test_project_marker_transient_read_retry(project,monkeypatch):
+    import errno
+    src,_,p=project;put(src,'a',b'a');w=new(p);ready(w)
+    original=eng.read_json;attempts=[]
+    def flaky(path,*a,**kw):
+        if path.name=='project.json' and not attempts:
+            attempts.append(1);raise OSError(errno.EINVAL,'simulated transient descriptor failure')
+        return original(path,*a,**kw)
+    monkeypatch.setattr(eng,'read_json',flaky);w.cycle()
+    assert attempts and w.last_snapshot['source_inventory_complete']
+    assert (p.destination/'a').read_bytes()==b'a'
+
+
+def test_idle_writer_notices_remote_policy_without_source_change(project):
+    from backup_desk import requests
+    from dataclasses import asdict
+    src,_,p=project;put(src,'a',b'a');w=new(p);ready(w)
+    initial_scan=w.last_scan;worker=threading.Thread(target=w.run,daemon=True);worker.start()
+    try:
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline and not (w.last_scan>initial_scan and w.phase=='Al día'):time.sleep(.03)
+        assert w.last_scan>initial_scan and w.phase=='Al día'
+        policy,rev,_=requests.current_policy(p)
+        ident=requests.enqueue(p,'policy',asdict(replace(policy,deleted='keep')),rev)
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline:
+            receipt=requests.result_for(p,ident)
+            if receipt and receipt.get('stage')=='reconciled' and not requests.pending(w.store):break
+            time.sleep(.05)
+        else:pytest.fail('Idle writer did not wake for remote policy request')
+        assert requests.current_policy(p)[0].deleted=='keep'
+    finally:
+        w.stop.set();w.wake_reconciliation.set();w.wake_discovery.set();worker.join(5)
+
+
+def test_transient_marker_read_does_not_initialize_missing_marker(project,monkeypatch):
+    import errno
+    src,_,p=project;put(src,'a',b'a');w=new(p);ready(w)
+    marker=w.store.meta/'project.json';saved=marker.read_bytes();original=eng.read_json;attempts=[]
+    def ambiguous(path,*a,**kw):
+        if path==marker:
+            attempts.append(1)
+            if len(attempts)==1:raise OSError(errno.EINVAL,'simulated transient descriptor failure')
+            return None
+        return original(path,*a,**kw)
+    monkeypatch.setattr(eng,'read_json',ambiguous);w.cycle()
+    assert len(attempts)==2 and marker.read_bytes()==saved
+    assert w.phase=='Esperando / error'

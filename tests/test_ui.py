@@ -243,7 +243,7 @@ def test_native_row_selection_height_and_outside_click(app,monkeypatch):
     assert not tree.selectionModel().hasSelection()
     ui.fill_tree(tree,groups,'profile',{'A','A/B'})
     assert not tree.selectionModel().hasSelection()
-    assert tree.currentItem().data(0,Qt.ItemDataRole.UserRole)=='A/B' and tree.currentColumn()==2
+    assert tree.currentItem() is None
     tree.setCurrentItem(tree.topLevelItem(0),0)
     QTest.mouseClick(button,Qt.MouseButton.LeftButton)
     assert not tree.selectionModel().hasSelection()
@@ -264,9 +264,9 @@ def test_table_row_selection_refresh_and_blank_click(app):
     assert table.currentRow()==0 and table.currentColumn()==2
     assert len(table.selectionModel().selectedIndexes())==4
     QTest.mouseClick(table.viewport(),Qt.MouseButton.LeftButton,pos=QPoint(100,table.viewport().height()-4))
-    assert not table.selectionModel().hasSelection()
+    assert not table.selectionModel().hasSelection() and not table.currentIndex().isValid()
     ui.fill(table,rows)
-    assert not table.selectionModel().hasSelection()
+    assert not table.selectionModel().hasSelection() and not table.currentIndex().isValid()
     table.close()
 
 
@@ -483,6 +483,47 @@ def test_conflicts_panel_reuses_existing_tab_and_keeps_historical_rows(app,tmp_p
         assert len(window.conflict_tree.rows)==1 and window.conflict_tree.locked
         window.snapshots['p']={'source_inventory_complete':True,'conflict_rows':[]};window.render_errors()
         assert not window.conflict_tree.rows
+    finally:
+        for timer in (window.timer,window.update_timer,window.accent_timer,window.layout_timer,window.request_timer):timer.stop()
+        window.closing=True;window.tray.hide();window.close()
+
+
+
+def test_conflicts_header_select_all_including_collapsed_rows(app):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from backup_desk.conflict_ui import ConflictTree,CHOICES,COL_ACTION
+    tree=ConflictTree();tree.resize(1000,300);tree.show();app.processEvents()
+    try:
+        tree.set_rows('p',[discrepancy('A/deep/a.xml'),discrepancy('B/b.xml')]);tree.collapseAll()
+        header=tree.header();pos=QPoint(header.sectionViewportPosition(0)+8,header.height()//2)
+        QTest.mouseClick(header.viewport(),Qt.MouseButton.LeftButton,pos=pos)
+        assert all(i.isSelected() for i in tree.items.values())
+        assert header.check_state==Qt.CheckState.Checked
+        QTest.mouseClick(header.viewport(),Qt.MouseButton.LeftButton,pos=pos)
+        assert not tree.selectionModel().hasSelection()
+        tree.expandAll();tree.setCurrentItem(tree.items['F:A/deep/a.xml'],0)
+        QTest.mouseClick(tree.viewport(),Qt.MouseButton.LeftButton,pos=QPoint(100,tree.viewport().height()-4))
+        assert not tree.currentIndex().isValid() and not tree.selectionModel().hasSelection()
+        tree.set_rows('p',[discrepancy('A/deep/a.xml')]);tree.set_locked(True)
+        assert not tree.items['F:A/deep/a.xml'].data(COL_ACTION,CHOICES)
+    finally:tree.close();tree.deleteLater();app.processEvents()
+
+
+def test_conflict_pending_overlay_keeps_action_and_disables_editing(app,tmp_path,monkeypatch):
+    from backup_desk.conflict_ui import COL_ACTION,CHOICES
+    monkeypatch.setattr(ui,'DATA',tmp_path);monkeypatch.setattr(ui,'autostart_enabled',lambda:False);monkeypatch.setattr(ui.MainWindow,'check_update',lambda self:None)
+    window=ui.MainWindow([])
+    try:
+        window.current_id='p';row=discrepancy('A/old.xml');window.snapshots['p']={'source_inventory_complete':True,'conflict_rows':[row]};window.render_errors()
+        window.conflict_tree.choose('F:A/old.xml','delete')
+        assert window.apply_conflicts.isEnabled()
+        window.shared_requests['p']={'a'*32:{'id':'a'*32,'kind':'decisions','stage':'registered','payload':[{**row,'action':'delete'}]}}
+        window.render_errors();item=window.conflict_tree.items['F:A/old.xml']
+        assert item.text(COL_ACTION)=='Eliminar' and not item.data(COL_ACTION,CHOICES)
+        assert not window.apply_conflicts.isEnabled() and not window.reset_conflicts.isEnabled()
+        assert 'Ejecutando' in window.conflict_note.text()
+        assert 'Ver configuración pendiente' in window.edit_button.text()
     finally:
         for timer in (window.timer,window.update_timer,window.accent_timer,window.layout_timer,window.request_timer):timer.stop()
         window.closing=True;window.tray.hide();window.close()

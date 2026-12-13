@@ -1,6 +1,6 @@
 """Non-destructive, resumable backup engine. No GUI dependencies."""
 from __future__ import annotations
-import hashlib, logging, os, shutil, socket, stat, threading, time, uuid
+import errno, hashlib, logging, os, shutil, socket, stat, threading, time, uuid
 from contextlib import contextmanager, ExitStack
 from collections import deque
 from dataclasses import dataclass
@@ -206,6 +206,7 @@ class Engine:
         self.scan_count=0; self.scan_started=0.; self.scan_duration=0.; self._activity={}; self._running=False; self._merged_at=0.; self.local_probe=None; self.wake_discovery=threading.Event(); self._scan_previous=None; self._observer_error=None
         self._poll_slots={}; self._remote_cache={}; self._publisher=None; self._observer_epoch=0; self._reconciling=False; self._writer_blocked_until=0.; self._monitor_reads={}; self._monitor_success={}
         self.action_rows={}; self.policy=Policy(); self.policy_revision="legacy"; self.excluded=set(); self.reconciliation={}; self._move_digests={}; self._needs_reconciliation=False
+        self.request_confirmations={}; self.published_requests=set(); self.finalized_requests=set(); self.released_requests=set(); self.wake_reconciliation=threading.Event()
         self.block=profile.transfer_block_mib*1024*1024 if profile.transfer_block_mib else BLOCK
     def check(self):
         if self.stop.is_set() or self.paused.is_set(): raise Interrupted()
@@ -240,13 +241,14 @@ class Engine:
         result['conflicts']=len(discrepancy_paths)
         result['policy']=asdict(self.policy)
         result['policy_revision']=self.policy_revision
+        result['request_confirmations']=dict(self.request_confirmations)
         if self._needs_reconciliation or self.reconciliation.get('complete') is False or (discovery and discovery[0]==str(self.source) and discovery[1]>self.last_scan and {e.rel.casefold():e.sig for e in self.entries}!={k:e.sig for k,e in discovery[2].items()}):
             result['source_inventory_complete']=False
             result['reconciliation']={'complete':False}
             result['conflict_rows']=[]
         if self._scan_previous is not None:
             # This is presentation only, never input to queue or verification.
-            for k in ('files','complete','bytes','verified','conflicts','states','groups','rows','backups','scan_time','inventory_time','source_inventory_complete','excluded_paths','reconciliation','conflict_rows','policy','policy_revision'):
+            for k in ('files','complete','bytes','verified','conflicts','states','groups','rows','backups','scan_time','inventory_time','source_inventory_complete','excluded_paths','reconciliation','conflict_rows','policy','policy_revision','request_confirmations'):
                 if k in self._scan_previous: result[k]=self._scan_previous[k]
             result['group_schema']=self._scan_previous.get('group_schema',1)
             result['inventory_time']=self._scan_previous.get('inventory_time',self._scan_previous.get('time',0))
@@ -304,6 +306,8 @@ class Engine:
             LOG.warning('No se pudo publicar estado NAS: %s',ex)
         else:
             self._published_inventory_time=d.get('inventory_time',0); self._inventory_publish_error=''
+            if d.get('source_inventory_complete') and not d.get('inventory_reconciling'):
+                self.published_requests.update(self.finalized_requests.intersection(d.get('request_confirmations',{})))
     @contextmanager
     def heartbeat(self):
         # Both publishers are scoped to this lease. No background metadata
@@ -331,7 +335,7 @@ class Engine:
     def _observe(self,kind,path,read,interval=2.,max_age=10.):
         if self._running:
             slot=self._poll_slots.setdefault(kind,PollSlot())
-            key=(self._observer_epoch,str(path)) if kind in ('heartbeat','inventory','lock') else str(path)
+            key=(self._observer_epoch,str(path)) if kind in ('heartbeat','inventory','lock','request-inbox') else str(path)
             return slot.poll(key,read,interval,max_age)
         # Synchronous single-cycle API used for explicit one-shot calls.
         started=time.monotonic()
@@ -347,7 +351,7 @@ class Engine:
             'age':max(0,now-obs.completed) if obs.completed else None,
             'last_ok_age':max(0,now-self._monitor_success[kind]) if kind in self._monitor_success else None}
     def _observe_payload(self,kind,path,errors):
-        obs=self._observe(kind,path,lambda:read_telemetry(path),5 if kind=='inventory' else 2)
+        obs=self._observe(kind,path,lambda:read_telemetry(path),2)
         v=obs.value
         good=isinstance(v,dict) and v.get('schema')==1
         # A long request may return an old cached response. Do not treat it
@@ -647,6 +651,7 @@ class Engine:
     def _apply_policies(self):
         self.action_rows={}
         if not self.reconciliation.get('complete'): return
+        self.message='Revalidando conflictos y políticas compartidas'; self.update(force=True,shared=False)
         executor=ActionExecutor(self)
         self._prune_decisions()
         for rel in self.reconciliation['deleted']:
@@ -657,6 +662,7 @@ class Engine:
                 if row['editable']: continue  # explicit manual resolution
                 row['state']='kept'
             elif row['action']=='delete':
+                self.message=f'Aplicando eliminación verificada: {rel}'; self.update(shared=False)
                 try: executor.delete(rel,record)
                 except MoveBlocked as ex: row.update(state='blocked',error=str(ex))
                 else: continue
@@ -913,6 +919,23 @@ class Engine:
             self.progress(e,'Registrando verificación',e.size,time.monotonic(),e.size)
             self.lease.check(force=True); self.store.save(e,final,sha,before_replace=lambda:self.lease.check(force=True))
             e.state='Verificado'; e.detail=''; self.action_rows.pop(e.rel.casefold(),None)
+    def read_project_marker(self,path):
+        for attempt in range(3):
+            self.check(); self.profile.check_destination(); io.check_components(path)
+            if self.lease:self.lease.check(force=True)
+            try:
+                value=read_json(path)
+                if value is None and attempt:raise OSError('No se pudo confirmar project.json tras un error transitorio')
+                return value
+            except OSError as ex:
+                if ex.errno not in (errno.EINVAL,errno.EBADF) or attempt==2: raise
+                LOG.warning('Lectura transitoria de project.json; reintentando con un descriptor nuevo: %s',ex)
+                self.stop.wait(.1*(attempt+1))
+
+    def request_waiting(self,known=()):
+        obs=self._observe('request-inbox',self.store.meta/'requests'/'inbox',lambda:project_requests.pending(self.store),2,8)
+        return any(p.stem not in known for p in (obs.value or []))
+
     def cycle(self):
         if self.stop.is_set(): return
         # Probe the local volume before any network I/O; it is only a candidate
@@ -949,10 +972,10 @@ class Engine:
                 try:
                     self.lease.check(force=True)
                     self.profile.check_destination()
-                    self.session=uuid.uuid4().hex; self.last_shared=0.; self._inventory_publish_error=''
+                    self.session=uuid.uuid4().hex; self.last_shared=0.; self._inventory_publish_error=''; self.finalized_requests.clear(); self.published_requests.clear(); self.released_requests.clear()
                     historical=self._remote_cache.get('inventory') or (self.last_snapshot if self.last_snapshot.get('source_inventory_complete') else None)
                     self._reset_remote()
-                    marker=self.store.meta/'project.json'; saved=read_json(marker)
+                    marker=self.store.meta/'project.json'; saved=self.read_project_marker(marker)
                     if saved is None: atomic_json(marker,self.profile.identity)
                     elif not identity_matches(self.profile.identity,saved): raise ValueError('El destino ya está asociado a otro disco/carpeta. No se sobrescribirá.')
                     policy=load_policy(self.store.meta,saved or self.profile.identity,self.profile.identity)
@@ -963,6 +986,7 @@ class Engine:
                     bound=(disk or {}).get('hardware_id','')
                     if bound and bound!=self.required_hardware: raise ValueError('Ha cambiado la identidad compartida del disco; se volverá a detectar')
                     if self.required_hardware and not bound: atomic_json(disk_path,{'hardware_id':self.required_hardware})
+                    if historical: self.request_confirmations.update(historical.get('request_confirmations',{}))
                     self._scan_previous=historical
                     self._published_inventory_time=(historical or {}).get('inventory_time',(historical or {}).get('time',0))
                     # No status.json read on the writer's critical path. Keep the
@@ -982,6 +1006,7 @@ class Engine:
                         self.store.load_catalog(manifest_progress)
                         MoveExecutor(self).recover()
                         ActionExecutor(self).recover()
+                        self.wake_reconciliation.clear()
                         requests=project_requests.consume(self)
                         if requests:
                             for result in requests:
@@ -998,12 +1023,15 @@ class Engine:
                         self._apply_policies()
                         self.scan_duration=time.monotonic()-self.scan_started; self.scan_started=0.; self._scan_previous=None; self._reconciling=False
                         LOG.info('Escaneo %s: %s archivos en %.2f s',self.profile.name,self.scan_count,self.scan_duration)
+                        project_requests.reconcile_receipts(self,requests)
                         self.phase='Preparado'; self.message='Procesando cola de archivos'; self.update(force=True,publish=True)
-                        self.drain_queue()
+                        self.drain_queue(requests)
+                        if not self._needs_reconciliation: project_requests.reconcile_receipts(self,requests)
                         waiting=any(e.state not in DONE for e in self.entries) or any(row['state'] not in DONE for row in self.snapshot()['rows'])
                         self.phase='Al día' if not waiting and not self.scan_errors else 'Pendientes / esperando'
                         self.message='Todos los archivos detectados están respaldados' if self.phase=='Al día' else 'Se volverán a comprobar automáticamente los pendientes y errores'
                     self.lease.check(force=True); self.update(force=True,publish=True)
+                    if not self._inventory_publish_error: project_requests.release_published(self)
                 except Interrupted:
                     self.phase='Pausado' if self.paused.is_set() else 'Interrumpido'
                     self.message='El parcial se conserva para continuar.'; self.current={}; self.scan_started=0.; self.lease.check(force=True); self.update(force=True,publish=True)
@@ -1070,15 +1098,16 @@ class Engine:
                 retry=self.retries.get(k)
                 if retry and retry[0]==e.sig and now<retry[2]: continue
                 e.state='Pendiente'; e.detail=''
-    def drain_queue(self):
+    def drain_queue(self,requests=()):
         queue=deque(); configured=None
-        next_refresh=0.; idle_since=None; next_requests=time.monotonic()+10
+        next_refresh=0.; idle_since=None; next_requests=0.; known={r['id'] for r in requests}
         while not self.finish_file.is_set():
             self.check()
             now=time.monotonic()
             if now>=next_requests:
-                next_requests=now+10
-                if project_requests.pending(self.store):
+                next_requests=now+2
+                project_requests.release_published(self)
+                if self.wake_reconciliation.is_set() or self.request_waiting(known):
                     self._needs_reconciliation=True; break
             priorities=self.profile.folder_priorities
             if now>=next_refresh or not queue or configured!=priorities:
@@ -1111,6 +1140,9 @@ class Engine:
                     raise
                 self.lease.check(force=True)
             finally: self.current={}
+            if requests and not self._needs_reconciliation:
+                before=set(self.finalized_requests); project_requests.reconcile_receipts(self,requests)
+                if self.finalized_requests!=before: self.update(force=True,publish=True)
             self.phase='Preparado'; self.message='Procesando cola de archivos'; self.update(force=True)
     def probe_local(self):
         """Advisory only: NAS identity must still be checked by the writer."""
@@ -1167,7 +1199,8 @@ class Engine:
                     self.last_scan=0.; self._merged_at=0.; self.directories=set()
                 if self.paused.is_set() or not probe or probe[1] is None or time.monotonic()<self._writer_blocked_until:
                     self.observe_without_disk()
-                else: self.cycle()
+                else:
+                    self.wake_reconciliation.clear(); self.cycle()
             except Exception as ex:
                 LOG.exception('Error inesperado en %s',self.profile.name); self.idle('Error',str(ex),remote=False)
             # If the inventory is settled, let independent discovery wake a new
@@ -1175,12 +1208,13 @@ class Engine:
             if self.phase=='Al día':
                 until=time.monotonic()+60
                 while time.monotonic()<until and not self.stop.is_set() and not self.finish_file.is_set():
-                    if self.paused.is_set() or self.audit.is_set(): break
+                    if self.paused.is_set() or self.audit.is_set() or self.wake_reconciliation.is_set() or self.request_waiting(): break
                     d=self.discovery
                     if d and d[0]==str(self.source) and d[1]>self.last_scan:
                         known={e.rel.casefold():e.sig for e in self.entries}
                         if known!={k:e.sig for k,e in d[2].items()}: break
                     probe=self.local_probe
                     if probe and probe[1]!=self.source: break
-                    self.stop.wait(2)
-            else: self.stop.wait(2 if self.source is None or self.paused.is_set() or self.last_remote or time.monotonic()<self._writer_blocked_until else 5)
+                    self.wake_reconciliation.wait(1)
+            elif self.source is None or self.paused.is_set() or self.last_remote or time.monotonic()<self._writer_blocked_until:self.stop.wait(1)
+            else:self.wake_reconciliation.wait(2)
