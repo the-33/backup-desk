@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from . import platform_io as io
+from . import io_diag as diag
 from .checkpoints import Journal, write_all, flush
 from .metrics import TransferMetrics, estimate_info
 from .priorities import queue_order
@@ -17,7 +18,7 @@ from .moves import MoveExecutor, MoveBlocked
 from .actions import ActionExecutor, decision_path, token_for
 from . import requests as project_requests
 from dataclasses import asdict
-from .telemetry import Observation, PollSlot, LatestPublisher
+from .telemetry import Observation, PollSlot, LatestPublisher, read_budget
 from .config import Profile, atomic_json, read_json, safe_relative, META, RESERVED_META, metadata_dir
 
 BLOCK = 4*1024*1024
@@ -40,9 +41,10 @@ class LeaseLost(OSError): pass
 @contextmanager
 def exclusive_project(path):
     # Only failure to acquire the project lock is a project lock conflict.
-    with ExitStack() as stack:
+    with diag.span("lock.lifetime",str(path)), ExitStack() as stack:
         try:
-            lock=stack.enter_context(io.project_lock(path))
+            with diag.span("lock.acquire",str(path)):
+                lock=stack.enter_context(io.project_lock(path))
         except io.BusyFile as ex:
             raise ProjectBusy(str(ex)) from ex
         yield lock
@@ -67,6 +69,7 @@ def digest(f, check, report=lambda n:None, block=None):
         h.update(b); n+=len(b); report(n)
     return h.hexdigest(), n
 
+@diag.traced("telemetry.read")
 def read_telemetry(path):
     """Atomic advisory metadata, read with sharing compatible with replacement."""
     import json
@@ -92,6 +95,14 @@ def ensure_dir(p):
     p.mkdir(parents=True,exist_ok=True)
     io.check_components(p)
 
+
+def ensure_scan_dir(p):
+    # Existing directories require no namespace mutation. Do not retain a
+    # cached authorization for later transactions; those keep ensure_dir.
+    io.check_components(p)
+    if p.is_dir(): return
+    ensure_dir(p)
+
 def no_link_file(p):
     try:
         if io.is_link(p): raise OSError(f'Enlace no permitido: {p}')
@@ -110,15 +121,16 @@ class Entry:
     def sig(self): return [self.size,self.mtime]
 
 class Lease:
-    def __init__(self,f): self.f=f; self.last=0; self.lost=False
+    def __init__(self,f,path=None): self.f=f; self.path=path; self.last=0; self.lost=False
     def check(self,force=False):
         if self.lost: raise LeaseLost('Bloqueo de almacenamiento perdido; se requiere una nueva sesión')
         now=time.monotonic()
         if force or now-self.last>8:
             try:
-                self.f.seek(0)
-                write_all(self.f,f'{socket.gethostname()} {time.time():.3f}\n'.encode())
-                flush(self.f); self.last=time.monotonic()
+                with diag.span("lock.validate",str(self.path),force=force):
+                    diag.call("lock.seek",str(self.path),self.f.seek,0)
+                    write_all(self.f,f'{socket.gethostname()} {time.time():.3f}\n'.encode())
+                    flush(self.f); self.last=time.monotonic()
             except OSError as ex:
                 self.lost=True
                 raise LeaseLost(f'No se pudo validar el bloqueo: {ex}') from ex
@@ -156,16 +168,16 @@ class Store:
     def fast_match(self,e,record,listing=None):
         if not record or record.get('source')!=e.sig or not record.get('sha256'): return False
         p=self.target(e.rel,record,check=listing is None)
-        if listing is None: return no_link_file(p) and signature(p.stat())==record.get('destination')
+        if listing is None: return no_link_file(p) and signature(diag.call("path.stat",str(p),p.stat))==record.get('destination')
         # Read-only scan cache, never used to authorize a write. Windows directory
         # enumeration supplies stat metadata without a separate SMB request per file.
         if p.parent not in listing:
             io.check_components(p.parent)
             files={}
             try:
-                with os.scandir(p.parent) as children:
+                with diag.span("directory.scandir",str(p.parent)), os.scandir(p.parent) as children:
                     for child in children:
-                        st=child.stat(follow_symlinks=False)
+                        st=diag.call("directory.entry_stat",child.path,child.stat,follow_symlinks=False)
                         if stat.S_ISREG(st.st_mode) and not getattr(st,'st_file_attributes',0)&0x400:
                             files[child.name]=signature(st)
             except FileNotFoundError: pass
@@ -207,7 +219,7 @@ class Engine:
         self._speed_samples=[]; self._speed_key=None; self.last_full=0.
         self.metrics=TransferMetrics(initial_metrics); self.directories=set(); self.last_estimate=None; self.last_estimate_missing=[]; self._published_inventory_time=0.; self._inventory_publish_error=""; self._remote_observations={}
         self.scan_count=0; self.scan_started=0.; self.scan_duration=0.; self._activity={}; self._running=False; self._merged_at=0.; self.local_probe=None; self.wake_discovery=threading.Event(); self._scan_previous=None; self._observer_error=None
-        self._poll_slots={}; self._remote_cache={}; self._publisher=None; self._observer_epoch=0; self._reconciling=False; self._writer_blocked_until=0.; self._monitor_reads={}; self._monitor_success={}; self._namespace_verified=False
+        self._poll_slots={}; self._read_budget=read_budget(profile.destination); self._remote_cache={}; self._publisher=None; self._observer_epoch=0; self._reconciling=False; self._writer_blocked_until=0.; self._monitor_reads={}; self._monitor_success={}; self._namespace_verified=False
         self.action_rows={}; self.policy=Policy(); self.policy_revision="legacy"; self.excluded=set(); self.reconciliation={}; self._move_digests={}; self._needs_reconciliation=False
         self.request_confirmations={}; self.published_requests=set(); self.finalized_requests=set(); self.released_requests=set(); self._processed_request_ids=set(); self.wake_reconciliation=threading.Event()
         self.block=profile.transfer_block_mib*1024*1024 if profile.transfer_block_mib else BLOCK
@@ -288,6 +300,7 @@ class Engine:
             else:
                 self.lease.check()
                 self._publish_inventory(d)
+    @diag.engine_span("telemetry.publish")
     def _write_telemetry(self,path,data):
         # Only advisory, replaceable JSON. Unlike checkpoints, manifests and
         # project identity, it need not survive power loss. Keep atomic rename.
@@ -337,8 +350,9 @@ class Engine:
         finally:
             done.set(); self._publisher.close(); worker.join(); self._publisher=None
     def _observe(self,kind,path,read,interval=2.,max_age=10.):
+        read=diag.observer_read(self,kind,path,read)
         if self._running:
-            slot=self._poll_slots.setdefault(kind,PollSlot())
+            slot=self._poll_slots.setdefault(kind,PollSlot(self._read_budget))
             key=(self._observer_epoch,str(path)) if kind in ('heartbeat','inventory','lock','request-inbox') else str(path)
             return slot.poll(key,read,interval,max_age)
         # Synchronous single-cycle API used for explicit one-shot calls.
@@ -500,7 +514,7 @@ class Engine:
     def observe_without_disk(self):
         def locate():
             self.profile.check_destination()
-            if not self.store.dest.parent.is_dir():raise FileNotFoundError('El almacenamiento de destino no está disponible')
+            if not diag.call("path.is_dir",str(self.store.dest.parent),self.store.dest.parent.is_dir):raise FileNotFoundError('El almacenamiento de destino no está disponible')
             return metadata_dir(self.store.dest)
         result=self._observe('namespace',self.store.dest,locate,30,90)
         good=result.value is not None and not result.error and result.duration<=STATUS_TTL
@@ -522,6 +536,7 @@ class Engine:
     def scan_check(self):
         self.check()
         if self.finish_file.is_set(): raise Interrupted()
+    @diag.engine_span("writer.scan")
     def scan(self):
         errors=[]; entries=[]; visited=set(); new_seen={}; listing={}; directories=set(); excluded=set()
         root=self.source; rules=IgnoreRules(self.policy.bckignore,self.policy.respect_gitignore)
@@ -542,7 +557,7 @@ class Engine:
             dirs[:]=allowed
             if b!=root and not rules.decide(rel_dir,True).excluded:
                 directories.add(rel_dir)
-                self.check(); ensure_dir(self.store.dest.joinpath(*b.relative_to(root).parts))
+                self.check(); ensure_scan_dir(self.store.dest.joinpath(*b.relative_to(root).parts))
             for name in sorted(files,key=str.casefold):
                 self.scan_check(); self.scan_count+=1; self.message=f'Escaneando · {self.scan_count} archivos examinados'; self.update(); p=b/name; rel=p.relative_to(root).as_posix()
                 try:
@@ -928,6 +943,7 @@ class Engine:
         obs=self._observe('request-inbox',self.store.meta/'requests'/'inbox',lambda:project_requests.pending(self.store),REQUEST_INTERVAL,8)
         return not obs.error and any(p.stem not in known for p in (obs.value or []))
 
+    @diag.engine_span("writer.cycle")
     def cycle(self):
         if self.stop.is_set(): return
         # Probe the local volume before any network I/O; it is only a candidate
@@ -941,7 +957,7 @@ class Engine:
             self.phase='Conectando con NAS'; self.message='Comprobando disponibilidad e identidad del respaldo'; self.update(force=True,shared=False)
         try:
             self.profile.check_destination()
-            if not self.store.dest.parent.is_dir(): self.idle('Esperando NAS','El directorio de red no está disponible.',remote=False); return
+            if not diag.call("path.is_dir",str(self.store.dest.parent),self.store.dest.parent.is_dir): self.idle('Esperando NAS','El directorio de red no está disponible.',remote=False); return
             self.store.refresh_meta()
             # Read the shared physical fingerprint before taking any write action.
             disk_path=self.store.meta/'disk.json'
@@ -955,12 +971,12 @@ class Engine:
                 self.seen.clear(); self.store.catalog=None; self.discovery=None; self._merged_at=0.; self._last_source=str(self.source); self.last_scan=0.; self.directories=set(); self.excluded.clear(); self.reconciliation={}; self.action_rows={}; self._move_digests.clear(); self._needs_reconciliation=False
             if self.paused.is_set(): self.seen.clear(); self.idle('Pausado','Pausa manual. No se iniciarán transferencias.'); return
             if self.source is None: self.observe_without_disk(); return
-            src=self.source.resolve(); dst=self.profile.destination.resolve()
-            if not self.store.dest.parent.is_dir(): self.idle('Esperando NAS','El directorio de red no está disponible.'); return
+            src=self.source.resolve(); dst=diag.call("path.resolve",str(self.profile.destination),self.profile.destination.resolve)
+            if not diag.call("path.is_dir",str(self.store.dest.parent),self.store.dest.parent.is_dir): self.idle('Esperando NAS','El directorio de red no está disponible.'); return
             if dst==src or src in dst.parents or dst in src.parents: raise ValueError('Origen y destino se solapan')
             self.store.prepare()
             with exclusive_project(self.store.meta/'lock') as lock:
-                self.lease=Lease(lock)
+                self.lease=Lease(lock,self.store.meta/'lock')
                 try:
                     self.lease.check(force=True)
                     self.profile.check_destination()
@@ -997,11 +1013,13 @@ class Engine:
                             self.message=f'Cargando manifiestos NAS · {manifest_count} examinados'; self.update()
                         def retry_catalog_read():
                             self.profile.check_destination(); self.lease.check(force=True)
-                        self.store.load_catalog(manifest_progress,retry_catalog_read)
+                        with diag.span("catalog.load",str(self.store.records)):
+                            self.store.load_catalog(manifest_progress,retry_catalog_read)
                         MoveExecutor(self).recover()
                         ActionExecutor(self).recover()
                         self.wake_reconciliation.clear()
-                        requests=project_requests.consume(self)
+                        with diag.span("requests.consume",str(self.store.meta)):
+                            requests=project_requests.consume(self)
                         self._processed_request_ids={r['id'] for r in requests}
                         if requests:
                             for result in requests:
@@ -1105,6 +1123,7 @@ class Engine:
                 retry=self.retries.get(k)
                 if retry and retry[0]==e.sig and now<retry[2]: continue
                 e.state='Pendiente'; e.detail=''
+    @diag.engine_span("writer.drain_queue")
     def drain_queue(self,requests=()):
         queue=deque(); configured=None
         next_refresh=0.; idle_since=None; next_requests=0.; known={r['id'] for r in requests}
@@ -1159,6 +1178,7 @@ class Engine:
         except (OSError,ValueError) as ex:
             self.local_probe=(time.monotonic(),None,str(ex))
         return self.local_probe[1]
+    @diag.engine_span("source.discovery")
     def discover(self):
         """Independent local device probe and read-only source discovery."""
         while not self.stop.is_set() and not self.finish_file.is_set():
@@ -1192,6 +1212,7 @@ class Engine:
                     if valid and policy is self.policy and root==self.source and root.is_dir() and not self.paused.is_set(): self.discovery=(str(root),started,entries)
                 except (OSError,ValueError): pass
             self.wake_discovery.wait(DISCOVERY_INTERVAL if root is not None else 2); self.wake_discovery.clear()
+    @diag.engine_span("engine.run")
     def run(self):
         self._running=True
         scanner=threading.Thread(target=self.discover,daemon=True); scanner.start()

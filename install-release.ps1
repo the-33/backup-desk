@@ -26,6 +26,7 @@ $legacyMenu = Join-Path $programs 'Rodaje Backup.lnk'
 $shortcut = $shell.CreateShortcut($menu)
 $shortcut.TargetPath = $exe
 $shortcut.WorkingDirectory = $dest
+$shortcut.IconLocation = ((Join-Path $dest 'BackupDesk-core.exe') + ",0")
 $shortcut.Save()
 if (Test-Path -LiteralPath $legacyMenu) {
     try {

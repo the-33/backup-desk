@@ -1,41 +1,37 @@
-# Backup Desk 1.5.2 — Observadores independientes
+# Backup Desk 1.5.3 — Contención de E/S, recuperación e icono de Windows
 
-Base: 1.5.1, commit `d4e90f0`. ZIP incremental con raíz directa. Sin nuevas dependencias.
+Base: commit `82084eaad8425f7b017798eeaf367ee4c68bddcf` (1.5.2). Extraer directamente en la raíz del proyecto principal, no en el worktree diagnóstico. No aplicar el diagnóstico 1.5.2 por separado: ya se incorpora su instrumentación. Se ha reconstruido la base desde los parches conservados; `PATCH_BASE_153.json` permite verificar el contenido base de los archivos que se reemplazan (SHA-256 con CRLF normalizado a LF). No sobrescribir modificaciones locales. No contiene archivos de respaldo reales, perfiles, ejecutables, dependencias ni credenciales.
 
-## Arquitectura
+## Cambios
 
-- El observador no consulta ni adquiere el bloqueo global del escritor. El bloqueo sigue siendo obligatorio para modificar datos, catálogo, políticas y ejecutar decisiones. La telemetría anuncia actividad, no demuestra propiedad del bloqueo.
-- `status.json` y `activity.json` se publican atómicamente mediante temporales distintos. Los lectores Windows permiten compartir lectura, escritura y borrado también en la ruta de compatibilidad. Si una operación falla se conserva el último inventario válido; no se leen temporales ni se autoriza ninguna acción destructiva a partir de telemetría.
-- Los estados nuevos llevan identidad del proyecto. Las lecturas de identidad, inventario y actividad son independientes. Una lectura reciente de inventario completo no se invalida solo por edad respecto al heartbeat; una publicación explícitamente pendiente o una lectura fallida sí impide editar hasta confirmar el estado. Los estados antiguos sin identidad todavía necesitan el marcador. No mezclar versiones de prueba.
-- La bandeja de solicitudes utiliza lecturas compartibles y su bloqueo corto independiente solo al enviar. Las acciones conservan la protección previa de revisión, token, manifiesto, origen y lease real.
-- Consultas de estado cada 2 s en condiciones normales, identidad y directorio cada 30 s, bandeja de UI cada 5 s sin solicitudes / 2 s con solicitudes. Un único I/O pendiente por canal y enfriamiento acotado tras consultas lentas/fallidas. Escaneo periódico de un escritor en reposo a 60 s, descubrimiento local cada 5 s, consulta de solicitudes independiente cada 2 s. Conflictos pendientes no fuerzan escaneos completos cada 2 s.
-- Reintentos acotados del catálogo por EINVAL/EBADF con comprobación del lease antes de volver a leer. Una lectura ambigua no se convierte en ausencia de manifiesto. El cierre y la reanudación conservan las garantías anteriores.
-- Cabecera de selección: objetivo capturado al pulsar, aplicado una vez al soltar. Se evita la doble entrega QWindow/QWidget. El indicador de última celda reutiliza la primitiva de foco de Qt; el aspecto final depende del estilo activo.
+- Máximo dos operaciones asíncronas de lectura consultiva simultáneas por ruta de respaldo normalizada y proceso; los canales del motor y el sondeo de solicitudes de la UI comparten el presupuesto. No se crean hilos extra esperando permiso. Otros destinos conservan su independencia. Una operación del sistema operativo no puede cancelarse de forma portable; si ambas están bloqueadas, se conserva la interfaz y los últimos datos conocidos. No es un bloqueo distribuido ni limita las operaciones transaccionales del escritor.
+- Reintentos de lecturas lentas: para los canales de 2 segundos, enfriamiento máximo de 8 segundos tras la finalización, frente a los 30 anteriores. Los canales de consulta menos frecuente conservan su cadencia mínima. Se descartan resultados de claves obsoletas aunque la clave vuelva al mismo valor.
+- Validación de los ancestros comunes una sola vez por búsqueda de metadatos; cada candidato sigue validándose. En un escaneo, si un directorio ya existe y ha pasado la comprobación, no se vuelve a crear. La creación real y las transacciones mantienen las validaciones anteriores. No se cachea autorización para escribir.
+- Preparación local de decisiones desde inventarios remotos completos, con identidad coincidente, aunque estén atrasados. Se bloquea el envío si la bandeja es conocida como no confirmada; el envío relee los tokens/revisión y la ejecución revalida el origen. Identidad explícitamente incorrecta, reconciliación incompleta y solicitudes activas siguen bloqueando cambios incompatibles. Indicación de decisiones procesadas cuando el inventario contiene la confirmación correspondiente; no retirar solicitudes hasta completar la confirmación existente.
+- Diagnóstico local opt-in `BACKUPDESK_IO_DIAG=1`: cuatro segmentos JSONL rotativos de hasta 16 MiB por proceso. Desactivado por defecto. Los registros de sesiones anteriores no se eliminan automáticamente. No se publican en el almacenamiento compartido. La instrumentación no registra contenido de archivos y preserva los códigos nativos de error.
+- Icono del menú Inicio: la 1.5.2 contiene recursos RT_ICON en BackupDesk-core.exe pero no en el lanzador BackupDesk.exe. El proceso de build extrae el grupo existente, lo incorpora al lanzador de .NET y verifica los recursos de ambos. El instalador define IconLocation explícitamente; el actualizador futuro repara el acceso directo existente si apunta al lanzador instalado. Una actualización desde un cliente anterior usa inicialmente su propio helper; si la caché de Windows conserva el icono anterior, reparar el acceso directo o ejecutar el instalador.
 
-## Aplicar y validar
+No cambia el protocolo de metadatos, SHA-256, checkpoints, bloqueo exclusivo, recuperación transaccional, detección de movimientos ni políticas de eliminados/modificados de 1.5.x. Se conserva la publicación atómica, incluida la frecuencia existente del inventario, para no alterar su confirmación. No se ha demostrado una causa única de los bloqueos; esta versión reduce la contención consultiva y mejora su tolerancia, no garantiza que desaparezcan los timeouts del sistema operativo.
 
-```powershell
-Set-Location C:\Projects\BackupDesk
-Expand-Archive -Path "$HOME\Downloads\OperaGX\BackupDesk-1.5.2.zip" -DestinationPath . -Force
-.\.venv\Scripts\python.exe -X faulthandler -m pytest -q
-if ($LASTEXITCODE -ne 0) { throw "Pytest ha fallado: $LASTEXITCODE" }
-```
+## Validación y publicación
 
-```powershell
-git status --short
-git diff --check
-git add -A
-git diff --cached --stat
-git commit -m "fix: decouple observers from writer locking and reconcile requests independently"
-git push origin main
-gh run watch --exit-status
-```
+1. Aplicar sobre main limpio en el commit base. Ejecutar Pytest en Windows (incluidas las pruebas Qt). No crear tag si falla la suite o CI.
+2. Revisar cambios, commit, push. La CI de Windows compila y verifica ambos ejecutables, icono, instalador y paquete. Tras CI correcta crear `v1.5.3`; el workflow genera una release en borrador, no pública.
+3. Verificar los checksums, manifiesto de dependencias, procedencia de fuentes y archivos del paquete y del instalador. Revisar licencias como en 1.5.2.
+4. Instalar/extractar el candidato aislado en ambos equipos. Con ambas instancias reales funcionando, verificar monitorización, resolución remota y coherencia de las políticas, ejecutar un movimiento y eliminación/conservación en el entorno de pruebas, comprobar un archivo grande y una desconexión controlada/reanudación si es viable. Verificar icono del acceso directo en instalación de prueba. No declarar resuelto el bloqueo de almacenamiento por una sola prueba sin incidencia.
+5. Publicar únicamente la release auditada y validada. Cerrar ambos clientes anteriores antes de utilizar el respaldo real; actualizar ambos, conservar los perfiles y metadatos existentes. Revisar las políticas de movimientos y eliminados antes de actuar. No habilitar eliminación automática para La Espiral hasta revisar las discrepancias reales. Conservar los borradores anteriores sin publicar.
 
-## Aceptación
+Pruebas locales Linux: 277 aprobadas, 3 omitidas (incluida la suite Qt y pruebas específicas de plataforma). Validación real de Windows, SMB, compilación .NET/PyInstaller, instalador y dos equipos pendiente. Sin dependencias nuevas. Las pruebas existentes de movimientos, duplicados, eliminados, interrupciones y recuperación forman parte de la suite.
 
-- Cerrar ambas instancias de prueba anteriores antes de usar el mismo candidato, mantener la configuración aislada y el respaldo sintético. No publicar los borradores 1.5.0/1.5.1 ni utilizar material real.
-- Con PC1 copiando un archivo sintético, abrir PC2 y observar progreso/conflictos. Confirmar que no hay consultas al lock desde PC2, ni pérdida del estado al cambiar de heartbeat. Comparar registros con PC2 cerrado y abierto.
-- Resolver los dos conflictos existentes desde PC2, conservar uno y eliminar el otro. Confirmar el bloqueo de acciones pendientes y la desaparición sincronizada tras publicación. Probar también cambios de políticas en ambos equipos.
-- Verificar selección de cabecera con ramas contraídas, foco residual, clic en espacio vacío y coherencia de estilo; Qt/Windows requiere aceptación visual real.
-- Verificar desconexiones únicamente con material sintético; no borrar el archivo lock, no forzar desbloqueo. No se garantiza que una NAS o una llamada SMB bloqueada respondan en un plazo fijo. El parche no modifica la infraestructura ni demuestra que Samba esté libre de errores.
-- Tras CI Windows, generar el borrador 1.5.2, auditar artefactos y validar antes de publicar.
+
+## Corrección de rotación diagnóstica (1.5.3)
+
+Aplicar sobre el parche 1.5.3 ya extraído, antes del commit/tag de publicación. La versión sigue siendo 1.5.3.
+
+- Cada segmento JSONL incorpora un UUID; la creación sigue siendo exclusiva (`xb`) y reintenta colisiones sin sobrescribir ni adoptar archivos ajenos.
+- Se conserva el límite de cuatro segmentos de 16 MiB por proceso, el registro local y la tolerancia a fallos del diagnóstico.
+- Prueba de regresión con reloj congelado: el código anterior reproduce `FileExistsError`; la corrección pasa. Prueba adicional de colisión deliberada con archivo preexistente.
+- Validación Linux sobre el proyecto reconstruido a partir de los parches: 278 pruebas superadas, 3 omitidas (Windows/Qt). Pendiente la suite Windows, CI y auditoría de la release.
+- No se modifica la lógica de respaldo, las políticas, el protocolo ni las dependencias.
+
+Extraer en la raíz del proyecto y ejecutar `python -X faulthandler -m pytest -q` con el entorno virtual habitual. No publicar si hay fallos.

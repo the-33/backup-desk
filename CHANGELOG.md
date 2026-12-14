@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.3 — Bounded shared-storage reads and Windows icon consistency
+
+- Bound asynchronous advisory reads to two in-flight operations per normalized backup destination and process, shared between the engine and request UI. Keep destinations independent, never queue blocked threads, retain channel caches and discard results from obsolete slot generations. Retry slow completed reads sooner, without cancelling kernel I/O or changing the writer lock.
+- Avoid duplicate common-ancestor checks when locating the metadata namespace and avoid redundant directory creation/checks for existing directories during scans. Actual directory creation, destructive operations, lease validation, durable manifests, checkpoints and SHA-256 verification retain their checks.
+- Allow local preparation of decisions from a complete, matching historical remote snapshot. Explicit identity mismatches and incomplete inventories remain locked. Disable sending when the shared inbox is unconfirmed; submission re-reads current tokens and policy and the source owner revalidates under the exclusive lease. Distinguish processed requests awaiting confirmation from ongoing execution.
+- Integrate optional local I/O diagnostics (`BACKUPDESK_IO_DIAG=1`), with four rolling 16 MiB segments per process, disabled by default. Previous process sessions are retained for analysis.
+- Copy the existing core icon resources into the Windows runtime launcher and specify the core icon in the Start menu shortcut on installation and subsequent updates. The build verifies the icon resources; installer CI checks the shortcut. No change of branding or new runtime dependency.
+- Intermittent storage stalls have been reproduced outside Backup Desk while a writer was running, but not consistently; the exact cause remains unproven. This release reduces advisory contention and improves recovery; do not claim that Windows/SMB timeouts are eliminated. Upgrade all participating clients together after Windows build, draft audit and two-client smoke tests.
+
 ## 1.5.2 — Independent observers and shared storage resilience
 
 - Remove all observer probes of the exclusive project lock. Writer ownership remains exclusively OS-enforced; remote activity is advisory. Embed project identity in snapshots and read inventory, activity and identity independently with bounded retry/cooldown. A fresh read of a complete inventory is not invalidated solely by heartbeat age.

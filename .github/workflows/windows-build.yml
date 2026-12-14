@@ -105,6 +105,10 @@ jobs:
           ./.venv/Scripts/python.exe tools/smoke_distribution.py $installed
           if ($LASTEXITCODE -ne 0) { throw 'Installed application smoke test failed' }
           if (Get-Process -Name BackupDesk,RodajeBackup,BackupDesk-core -ErrorAction SilentlyContinue) { throw 'Silent setup started the application' }
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Backup Desk.lnk'
+          $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($menu)
+          $iconPath, $iconIndex = $shortcut.IconLocation -split ',(?=[^,]*$)'
+          if ($shortcut.TargetPath -ne $installed -or $iconPath.Trim() -ne (Join-Path (Split-Path $installed) 'BackupDesk-core.exe') -or $iconIndex.Trim() -ne '0') { throw 'Incorrect Start menu shortcut or icon' }
           $root = Join-Path $env:LOCALAPPDATA 'BackupDesk'
           $uninstall = Join-Path $root 'Uninstall.exe'
           $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BackupDesk'

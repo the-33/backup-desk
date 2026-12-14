@@ -8,6 +8,7 @@ import hashlib
 import struct
 import time
 from pathlib import Path
+from . import io_diag as diag
 
 LOG=logging.getLogger(__name__)
 WINDOWS = os.name == 'nt'
@@ -51,18 +52,19 @@ def long_path(path: Path | str) -> str:
     return p
 
 @contextlib.contextmanager
-def close_preserving_error(f):
+def close_preserving_error(f,path=None):
     try:
         yield f
     except BaseException:
-        try: f.close()
+        try: diag.call("handle.close",str(path if path is not None else getattr(f,"name","?")),f.close)
         except OSError: LOG.warning('Error secundario cerrando descriptor',exc_info=True)
         raise
-    else: f.close()
+    else: diag.call("handle.close",str(path if path is not None else getattr(f,"name","?")),f.close)
 
 @contextlib.contextmanager
 def win_open(path: Path, access: int, share: int, disposition: int, flags: int, mode: str):
-    h = K.CreateFileW(long_path(path), access, share, None, disposition, flags, None)
+    h = diag.native_call("win.CreateFileW",str(path),K.CreateFileW,lambda h:h!=INVALID,
+        (long_path(path),access,share,None,disposition,flags,None),access=access,share=share,disposition=disposition,flags=flags)
     if h == INVALID:
         e = C.get_last_error()
         if e in (32,33):
@@ -71,14 +73,14 @@ def win_open(path: Path, access: int, share: int, disposition: int, flags: int, 
     try:
         fd = msvcrt.open_osfhandle(h, os.O_BINARY | (os.O_RDONLY if mode == 'rb' else os.O_RDWR))
     except BaseException:
-        K.CloseHandle(h)
+        diag.native_call("win.CloseHandle",str(path),K.CloseHandle,bool,(h,))
         raise
     try:
         f = os.fdopen(fd, mode, buffering=0)
     except BaseException:
         os.close(fd)
         raise
-    with close_preserving_error(f):
+    with close_preserving_error(f,path):
         yield f
 
 @contextlib.contextmanager
@@ -90,17 +92,18 @@ def monitor_handle(path: Path):
     """
     names=dict.fromkeys((os.path.abspath(os.fspath(path)),long_path(path)))
     for name in names:
-        h=K.CreateFileW(name,0x80000000,7,None,3,0x80,None)
+        h=diag.native_call("win.CreateFileW.monitor",str(path),K.CreateFileW,lambda h:h!=INVALID,
+            (name,0x80000000,7,None,3,0x80,None),access=0x80000000,share=7,flags=0x80)
         if h!=INVALID: break
         error=C.get_last_error()
         if error in (32,33): raise BusyFile(f'Archivo ocupado (Win32 {error}): {path}')
     else: raise C.WinError(error)
     try: yield h
     except BaseException:
-        if not K.CloseHandle(h): LOG.warning('Error secundario cerrando handle de lectura: %s',C.get_last_error())
+        if not diag.native_call("win.CloseHandle",str(path),K.CloseHandle,bool,(h,)): LOG.warning('Error secundario cerrando handle de lectura: %s',C.get_last_error())
         raise
     else:
-        if not K.CloseHandle(h): raise C.WinError(C.get_last_error())
+        if not diag.native_call("win.CloseHandle",str(path),K.CloseHandle,bool,(h,)): raise C.WinError(C.get_last_error())
 
 
 def read_monitor_bytes(path: Path, limit=None):
@@ -110,7 +113,7 @@ def read_monitor_bytes(path: Path, limit=None):
         while True:
             if limit is not None and total>=limit:break
             amount=len(buf) if limit is None else min(len(buf),limit-total)
-            if not K.ReadFile(h,buf,amount,C.byref(n),None):
+            if not diag.native_call("win.ReadFile",str(path),K.ReadFile,bool,(h,buf,amount,C.byref(n),None)):
                 error=C.get_last_error()
                 if error==38: break  # ERROR_HANDLE_EOF
                 raise C.WinError(error)
@@ -119,6 +122,7 @@ def read_monitor_bytes(path: Path, limit=None):
         return b''.join(chunks)
 
 
+@diag.traced("shared.read")
 def read_shared_bytes(path: Path, limit=None):
     """Observer-only read; never deny write or atomic replacement on Windows.
 
@@ -166,7 +170,7 @@ def project_lock(path: Path):
     else:
         import fcntl
         fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os,'O_NOFOLLOW',0), 0o600)
-        with close_preserving_error(os.fdopen(fd,'r+b',buffering=0)) as f:
+        with close_preserving_error(os.fdopen(fd,'r+b',buffering=0),path) as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
@@ -208,7 +212,7 @@ def partial_writer(path: Path):
     else:
         import fcntl
         fd=os.open(path, os.O_RDWR | os.O_CREAT | getattr(os,'O_NOFOLLOW',0), 0o600)
-        with close_preserving_error(os.fdopen(fd,'r+b',buffering=0)) as f:
+        with close_preserving_error(os.fdopen(fd,'r+b',buffering=0),path) as f:
             try: fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e: raise BusyFile(str(path)) from e
             yield f
@@ -216,16 +220,18 @@ def partial_writer(path: Path):
 def publish_no_replace(part: Path, final: Path):
     if WINDOWS:
         # MOVEFILE_WRITE_THROUGH only; never REPLACE_EXISTING or COPY_ALLOWED.
-        if not K.MoveFileExW(long_path(part), long_path(final), 8):
+        if not diag.native_call("win.MoveFileExW",str(final),K.MoveFileExW,bool,(long_path(part),long_path(final),8)):
             raise C.WinError(C.get_last_error())
     else:
         os.link(part, final, follow_symlinks=False)
         part.unlink()
 
+@diag.traced("path.lstat")
 def is_link(path: Path) -> bool:
     s = path.lstat()
     return stat.S_ISLNK(s.st_mode) or bool(getattr(s,'st_file_attributes',0) & 0x400)
 
+@diag.traced("path.check_components")
 def check_components(path: Path):
     """Check every existing component; never follow junctions/symlinks."""
     for p in reversed((path,*path.parents)):
@@ -236,18 +242,20 @@ def check_components(path: Path):
             continue
 
 
+@diag.traced("path.attributes")
 def telemetry_attributes(path: Path) -> int:
     """Win32 attributes without opening a reparse-point handle (legacy SMB)."""
     # Use the normal UNC spelling first, just as ordinary Windows clients do.
     raw=os.path.abspath(os.fspath(path))
     errors=[]
     for name in dict.fromkeys((raw,long_path(path))):
-        attrs=K.GetFileAttributesW(name)
+        attrs=diag.native_call("win.GetFileAttributesW",str(path),K.GetFileAttributesW,lambda a:a!=0xffffffff,(name,))
         if attrs!=0xffffffff: return attrs
         errors.append(C.get_last_error())
     raise C.WinError(errors[0])
 
 
+@diag.traced("path.check_telemetry_components")
 def check_telemetry_components(path: Path):
     """Read-only monitor path check; never relax the writer's path policy.
 

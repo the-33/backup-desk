@@ -537,3 +537,24 @@ def test_conflict_pending_overlay_keeps_action_and_disables_editing(app,tmp_path
     finally:
         for timer in (window.timer,window.update_timer,window.accent_timer,window.layout_timer,window.request_timer):timer.stop()
         window.closing=True;window.tray.hide();window.close()
+
+
+def test_stale_matching_remote_inventory_allows_staging_not_unconfirmed_send(app,tmp_path,monkeypatch):
+    from backup_desk.config import Profile
+    monkeypatch.setattr(ui,'DATA',tmp_path);monkeypatch.setattr(ui,'autostart_enabled',lambda:False);monkeypatch.setattr(ui.MainWindow,'check_update',lambda self:None)
+    window=ui.MainWindow([])
+    try:
+        p=Profile('p','test','volume','src','src',str(tmp_path))
+        window.profiles=[p];window.current_id=p.id
+        row=discrepancy('A/old.xml')
+        snap={'shared':True,'identity':p.identity,'source_inventory_complete':True,'inventory_read_ok':False,'inventory_lagging':True,'conflict_rows':[row]}
+        window.snapshots[p.id]=snap;window.request_health[p.id]=False;window.render_errors()
+        assert not window.conflict_tree.locked
+        window.conflict_tree.choose('F:A/old.xml','keep')
+        assert window.conflict_tree.decisions() and not window.apply_conflicts.isEnabled() and window.reset_conflicts.isEnabled()
+        window.request_health[p.id]=True;window.refresh_conflict_controls();assert window.apply_conflicts.isEnabled()
+        window.snapshots[p.id]={**snap,'identity_mismatch':True};window.render_errors()
+        assert window.conflict_tree.locked and not window.apply_conflicts.isEnabled()
+    finally:
+        for timer in (window.timer,window.update_timer,window.accent_timer,window.layout_timer,window.request_timer):timer.stop()
+        window.closing=True;window.tray.hide();window.close()

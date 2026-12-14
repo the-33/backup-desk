@@ -22,7 +22,7 @@ from .policy import Policy
 from . import requests as project_requests
 from .conflict_ui import ConflictTree, PolicyEditor, conflict_rows
 from .table_ui import TableSelectionGuard, NativeRowDelegate, native_row_selection, blend_color, contrast_text
-from .telemetry import PollSlot
+from .telemetry import PollSlot, read_budget
 
 
 def dt(t): return time.strftime('%d/%m/%Y %H:%M:%S',time.localtime(t)) if t else '—'
@@ -885,7 +885,10 @@ class MainWindow(QMainWindow):
             pid=p.id;known=self.shared_requests.get(pid,{})
             ids=set(known)
             if pid in self.pending_requests:ids.add(self.pending_requests[pid][0])
-            ids=tuple(sorted(ids));slot=self.request_slots.setdefault(pid,PollSlot())
+            ids=tuple(sorted(ids));budget=read_budget(p.destination)
+            slot=self.request_slots.get(pid)
+            if slot is None or slot.budget is not budget:
+                slot=self.request_slots[pid]=PollSlot(budget)
             obs=slot.poll((str(p.destination),p.identity,ids),lambda p=p,ids=ids:project_requests.monitor(p,ids),2 if ids else 5,15)
             if not isinstance(obs.value,dict) or obs.error:
                 if obs.error:
@@ -914,7 +917,7 @@ class MainWindow(QMainWindow):
         else:self.refresh_conflict_controls()
     def submit_conflicts(self):
         p=self.selected();rows=self.conflict_tree.decisions()
-        if not p or not rows or self.conflict_tree.locked or self.update_draining or self.command_context is not None or self.project_busy(p.id):return
+        if not p or not rows or self.conflict_tree.locked or self.update_draining or self.command_context is not None or self.project_busy(p.id) or self.request_health.get(p.id) is False:return
         if QMessageBox.question(self,APP,f'¿Enviar {len(rows)} decisiones? Se revalidarán con el origen y la política actual antes de modificar el destino.',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
         revisions={r.get('revision') for r in rows}
         if len(revisions)!=1:QMessageBox.warning(self,APP,'Revisiones incompatibles; actualiza el inventario.');return
@@ -924,14 +927,17 @@ class MainWindow(QMainWindow):
         tree=self.conflict_tree;pending=len(tree.decisions());rows=list(tree.rows.values());manual=sum(bool(r.get('editable')) for r in rows)
         self.conflict_count.setText(f'{len(rows)} conflictos · {manual} manuales · {len(rows)-manual} automáticos / revisión')
         busy=self.command_context is not None or self.project_busy(self.current_id) or self.update_draining
-        self.apply_conflicts.setEnabled(bool(pending and not busy and not tree.locked));self.reset_conflicts.setEnabled(bool(pending and not busy and not tree.locked))
+        self.apply_conflicts.setEnabled(bool(pending and not busy and not tree.locked and self.request_health.get(self.current_id) is not False));self.reset_conflicts.setEnabled(bool(pending and not busy and not tree.locked))
         note=self.request_notes.get(self.current_id,'')
         active=self.active_project_requests(self.current_id)
         if active:
             policy=any(x.get('kind')=='policy' for x in active)
             registered=any(x.get('stage') in ('registered','reconciled') for x in active)
             if all(x.get('stage')=='reconciled' for x in active):note='Reconciliación registrada · sincronizando inventario'
-            elif registered:note='Aplicando configuración compartida' if policy else 'Ejecutando decisiones'
+            elif registered:
+                d=self.snapshots.get(self.current_id,{})
+                confirmed=d.get('request_confirmations',{})
+                note=('Decisiones procesadas · sincronizando confirmación' if not policy and all(x.get('id') in confirmed for x in active) else ('Aplicando configuración compartida' if policy else 'Ejecutando decisiones'))
             else:
                 note='Configuración enviada' if policy else 'Decisiones enviadas'
                 d=self.snapshots.get(self.current_id,{})
@@ -942,9 +948,11 @@ class MainWindow(QMainWindow):
         elif self.project_busy(self.current_id):note='Solicitud pendiente de confirmación; acciones bloqueadas.'
         if self.command_context is not None and self.command_context[1].id==self.current_id:
             note={'read_policy':'Consultando configuración…','save_policy':'Enviando configuración…','decisions':'Enviando decisiones…','create':'Creando respaldo…'}.get(self.command_context[0],note)
-        elif self.request_health.get(self.current_id) is False:note='No se ha podido confirmar la bandeja compartida; reintentando. Acciones bloqueadas.'
+        elif self.request_health.get(self.current_id) is False:note='Bandeja compartida sin confirmar; se reintentará. Puedes preparar decisiones, pero no enviarlas todavía.'
         elif tree.locked and not note:note='Inventario en reconciliación o sin confirmar; decisiones temporalmente deshabilitadas.'
-        elif self.snapshots.get(self.current_id,{}).get('shared') and not note:note='Inventario compartido leído · las decisiones se revalidarán en el escritor.'
+        elif self.snapshots.get(self.current_id,{}).get('shared') and not note:
+            d=self.snapshots[self.current_id]
+            note=('Inventario compartido atrasado; las decisiones se comprobarán antes de enviarse y ejecutarse.' if not d.get('inventory_read_ok') or d.get('inventory_lagging') else 'Inventario compartido leído · las decisiones se revalidarán en el escritor.')
         self.conflict_note.setText((note if busy and note else f'{pending} decisiones preparadas'+(' · '+note if note else '')))
         self.project_status.setText(('● '+note) if busy and note else '')
         self.project_status.setVisible(bool(busy and note))
@@ -1102,7 +1110,13 @@ class MainWindow(QMainWindow):
         if self.command_context and self.command_context[1].id==self.current_id and self.command_context[0]=='save_policy':
             active=[*active,{'kind':'policy','payload':self.command_context[2][1],'stage':'sending'}]
         rows=project_requests.overlay_conflicts(rows,active)
-        locked=historical or self.project_busy(self.current_id) or self.request_health.get(self.current_id) is False or self.command_context is not None or self.update_draining
+        # Preparing an intent is not permission to write. A complete, matching
+        # historical remote snapshot can still be edited locally. The submit
+        # path re-reads current tokens and policy under the submission lock;
+        # the writer independently revalidates actual content and ownership.
+        p=self.selected()
+        historical_remote=bool(p and d.get('shared') and d.get('identity')==p.identity and d.get('source_inventory_complete') and not d.get('inventory_reconciling') and not d.get('identity_mismatch') and d.get('nas_online') is not False)
+        locked=(historical and not historical_remote) or bool(d.get('identity_mismatch')) or self.project_busy(self.current_id) or self.command_context is not None or self.update_draining
         self.conflict_tree.set_rows(self.current_id,rows,locked=locked)
         self.conflict_tree.set_locked(locked)
         self.refresh_conflict_controls()

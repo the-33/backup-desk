@@ -6,6 +6,7 @@ writer still validates the current policy, source and manifest on reconciliation
 from dataclasses import asdict
 import json, time, uuid
 from . import platform_io as io
+from . import io_diag as diag
 from .config import atomic_json, read_json
 from .policy import Policy, load_policy, policy_revision, save_policy, identity_matches
 from .actions import allowed, submit_decision
@@ -95,7 +96,7 @@ def enqueue(profile, kind, payload, expected_revision):
             if kind=='decisions':
                 # Reject an obsolete observer snapshot before writing an intent.
                 snap=read_telemetry(store.snapshot)
-                if not isinstance(snap,dict) or not snap.get('source_inventory_complete') or snap.get('inventory_reconciling') or snap.get('policy_revision')!=expected_revision:
+                if not isinstance(snap,dict) or ('identity' in snap and snap['identity']!=profile.identity) or not snap.get('source_inventory_complete') or snap.get('inventory_reconciling') or snap.get('policy_revision')!=expected_revision:
                     raise ValueError('Inventario no confirmado; espera a que se sincronice.')
                 current={(r.get('rel'),r.get('token'),r.get('revision')) for r in snap.get('conflict_rows',[]) if r.get('editable')}
                 if any((r.get('rel'),r.get('token'),r.get('revision')) not in current for r in _decision_rows(payload)):
@@ -107,7 +108,9 @@ def enqueue(profile, kind, payload, expected_revision):
 
 def pending(store):
     directory=store.meta/'requests'/'inbox'; io.check_components(directory)
-    try: paths=[p for p in directory.iterdir() if p.suffix=='.json']
+    try:
+        with diag.span("requests.listdir",str(directory)):
+            paths=[p for p in directory.iterdir() if p.suffix=='.json']
     except FileNotFoundError: return []
     return sorted(p for p in paths if len(p.stem)==32 and all(c in '0123456789abcdef' for c in p.stem))
 

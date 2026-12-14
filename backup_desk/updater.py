@@ -217,6 +217,19 @@ try {
                 Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $v
             }
         } catch { Log "No se pudo actualizar el registro de desinstalacion: $_" }
+        # Refresh the installed Start menu shortcut without changing its target
+        # or creating one for a portable/test instance. Best effort only.
+        try {
+            $menu=Join-Path ([Environment]::GetFolderPath('Programs')) 'Backup Desk.lnk'
+            if (Test-Path -LiteralPath $menu -PathType Leaf) {
+                $shell=New-Object -ComObject WScript.Shell
+                $shortcut=$shell.CreateShortcut($menu)
+                if ($shortcut.TargetPath -eq (Join-Path $dest 'BackupDesk.exe')) {
+                    $shortcut.IconLocation=((Join-Path $dest 'BackupDesk-core.exe') + ',0')
+                    $shortcut.Save()
+                }
+            }
+        } catch { Log "No se pudo actualizar el icono del acceso directo: $_" }
         Stage 'Actualización instalada' 100
         Log 'Actualizacion instalada; version anterior conservada'
     } catch {

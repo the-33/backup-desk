@@ -3,6 +3,7 @@ import json, os, uuid, sys, time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path, PurePosixPath
 from . import platform_io as io
+from . import io_diag as diag
 
 APP = 'Backup Desk'
 DATA = Path(os.environ.get('LOCALAPPDATA', str(Path.home()/'.local/share'))) / 'BackupDesk'
@@ -12,13 +13,18 @@ META = '.backup-desk'
 LEGACY_META = '.rodaje-backup'
 RESERVED_META = frozenset((META, LEGACY_META))
 
+@diag.traced("metadata.namespace")
 def metadata_dir(dest: Path) -> Path:
     # Never choose a second lock namespace for an existing backup.
     found = []
+    # Common ancestors are validated once per namespace lookup, not cached
+    # across lookups. Each candidate is still checked for reparse points.
+    io.check_components(dest)
     for name in (META, LEGACY_META):
         path = dest/name
-        io.check_components(path)
-        try: st = path.stat()
+        try:
+            if io.is_link(path): raise OSError(f'Enlace o punto de reanálisis no permitido: {path}')
+            st = diag.call("path.stat",str(path),path.stat)
         except FileNotFoundError: continue
         import stat
         if not stat.S_ISDIR(st.st_mode): raise ValueError(f'Metadatos no válidos: {path}')
@@ -27,30 +33,32 @@ def metadata_dir(dest: Path) -> Path:
     return found[0] if found else dest/META
 
 
+@diag.traced("json.publish")
 def atomic_json(path: Path, data, *, durable=True, before_replace=None):
     tmp = path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
     replaced=False; created=False
     try:
-        with io.close_preserving_error(tmp.open('x',encoding='utf-8')) as f:
+        with io.close_preserving_error(diag.call('json.open_temp',str(tmp),tmp.open,'x',encoding='utf-8')) as f:
             created=True
-            json.dump(data,f,ensure_ascii=False,separators=(',',':'))
-            f.flush()
-            if durable: os.fsync(f.fileno())
+            diag.call('json.write_temp',str(tmp),json.dump,data,f,ensure_ascii=False,separators=(',',':'))
+            diag.call("json.flush",str(tmp),f.flush)
+            if durable: diag.call("json.fsync",str(tmp),os.fsync,f.fileno())
         for attempt in range(5):
             try:
                 if before_replace is not None: before_replace()
-                os.replace(tmp,path); replaced=True; break
+                diag.call("json.replace",str(path),os.replace,tmp,path); replaced=True; break
             except PermissionError:
                 if attempt==4: raise
                 time.sleep(.05*(attempt+1))
     finally:
         if created and not replaced:
-            try: tmp.unlink(missing_ok=True)
+            try: diag.call("json.cleanup_temp",str(tmp),tmp.unlink,missing_ok=True)
             except OSError: pass
 
+@diag.traced("json.read")
 def read_json(path: Path, default=None):
     try:
-        with path.open(encoding='utf-8') as f: return json.load(f)
+        with diag.call('json.open_read',str(path),path.open,encoding='utf-8') as f: return diag.call('json.load',str(path),json.load,f)
     except FileNotFoundError: return default
 
 def local_client_id():

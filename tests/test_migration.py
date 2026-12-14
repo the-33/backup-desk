@@ -53,10 +53,24 @@ def test_corrupt_migration_marker_fails_closed(tmp_path):
 def test_release_names_consistent():
     from backup_desk import updater, __version__
     root=Path(__file__).resolve().parents[1]
-    assert __version__=='1.5.2'
+    assert __version__=='1.5.3'
     assert updater.ASSET=='BackupDesk-windows-x64.zip'
     assert updater.ASSET in (root/'.github/workflows/windows.yml').read_text()
     assert 'BackupDesk.exe' in (root/'build.ps1').read_text()
     assert 'BackupDesk.exe' in (root/'install-release.ps1').read_text()
     assert 'BackupDesk.exe' in updater.APPLY
     assert 'RodajeBackup.exe' not in updater.APPLY
+
+
+def test_namespace_lookup_rejects_both_and_linked_candidates(tmp_path):
+    from backup_desk.config import metadata_dir, META, LEGACY_META
+    root=tmp_path/'backup';root.mkdir()
+    assert metadata_dir(root)==root/META
+    (root/LEGACY_META).mkdir();assert metadata_dir(root)==root/LEGACY_META
+    (root/META).mkdir()
+    with pytest.raises(ValueError,match='Dos directorios'):metadata_dir(root)
+    (root/META).rmdir();(root/LEGACY_META).rmdir()
+    other=tmp_path/'other';other.mkdir()
+    try:(root/META).symlink_to(other,target_is_directory=True)
+    except (OSError,NotImplementedError):pytest.skip('Symlink unavailable on this system')
+    with pytest.raises(OSError,match='Enlace'):metadata_dir(root)

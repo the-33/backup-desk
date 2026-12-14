@@ -106,3 +106,25 @@ def test_windows_product_resources(tmp_path):
     build=(Path(__file__).resolve().parents[1]/'build.ps1').read_text()
     assert '--version-file $versionResource' in build
     assert '$launcherSource $assemblyResource' in build
+
+
+def test_copy_icon_group_preserves_multiple_image_sizes():
+    import struct
+    from tools.copy_exe_icon import encode_ico, image_set
+    group=struct.pack('<HHH',0,1,2)
+    group+=struct.pack('<BBBBHHIH',16,16,0,0,1,32,3,7)
+    group+=struct.pack('<BBBBHHIH',0,0,0,0,1,32,4,9)
+    ico=encode_ico(group,{7:b'abc',9:b'defg'}.__getitem__)
+    assert image_set(ico)==[(0,0,0,32,b'defg'),(16,16,0,32,b'abc')]
+    with pytest.raises(ValueError):encode_ico(group,lambda _:b'bad')
+
+
+def test_launcher_and_start_menu_share_the_core_icon():
+    from backup_desk import updater
+    root=Path(__file__).resolve().parents[1]
+    build=(root/'build.ps1').read_text(encoding='utf-8')
+    install=(root/'install-release.ps1').read_text(encoding='utf-8')
+    assert '/win32icon:$launcherIcon' in build
+    assert 'copy_exe_icon.py --verify $coreExe $built' in build
+    assert '$shortcut.IconLocation' in install and 'BackupDesk-core.exe' in install
+    assert '$shortcut.IconLocation' in updater.APPLY and '$shortcut.TargetPath -eq' in updater.APPLY

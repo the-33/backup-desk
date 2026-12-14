@@ -73,3 +73,64 @@ def test_destination_requires_explicit_absolute_path():
     from backup_desk.platform_io import unc_path
     for path in ('','relative/folder'):
         with pytest.raises(ValueError,match='absoluta'): unc_path(path)
+
+
+def wait_observation(slot, key, read, timeout=3):
+    until=time.monotonic()+timeout
+    while time.monotonic()<until:
+        obs=slot.poll(key,read,100)
+        if obs.completed: return obs
+        time.sleep(.005)
+    pytest.fail('Observation did not complete')
+
+
+def test_shared_read_budget_limits_workers_without_blocking_ui(tmp_path):
+    from backup_desk.telemetry import read_budget
+    budget=read_budget(tmp_path/'backup')
+    assert read_budget(tmp_path/'backup') is budget
+    slots=[PollSlot(budget) for _ in range(5)]
+    other=PollSlot(read_budget(tmp_path/'other'))
+    release=threading.Event(); started=[threading.Event() for _ in range(2)]
+    def blocking(i):
+        started[i].set(); assert release.wait(5); return i
+    calls=[]
+    def third(): calls.append(2); return 2
+    try:
+        for i in range(2): slots[i].poll(i,lambda i=i:blocking(i),100)
+        assert all(e.wait(2) for e in started)
+        for _ in range(30):
+            for i in range(2,5):
+                assert slots[i].poll(i,third,100).pending
+                assert slots[i]._worker is None
+        assert not calls
+        assert wait_observation(other,'independent',lambda: 'ok').value=='ok'
+        release.set()
+        for i in range(2): assert wait_observation(slots[i],i,lambda:None).value==i
+        assert wait_observation(slots[2],2,third).value==2
+        assert calls==[2]
+    finally: release.set()
+
+
+def test_slow_success_retries_before_old_thirty_second_cooldown(monkeypatch):
+    from backup_desk import telemetry
+    slot=PollSlot()
+    slot._key='read'
+    now=100.
+    slot._result=telemetry.Observation('old',completed=now-9,duration=65.)
+    monkeypatch.setattr(telemetry.time,'monotonic',lambda:now)
+    called=threading.Event()
+    def read(): called.set();return 'fresh'
+    obs=slot.poll('read',read,2,10)
+    assert obs.pending and obs.value=='old'
+    assert called.wait(2)
+
+
+def test_slot_discards_result_after_aba_key_change():
+    slot=PollSlot();entered=threading.Event();release=threading.Event()
+    def old():entered.set();assert release.wait(3);return 'old'
+    try:
+        slot.poll('A',old,100);assert entered.wait(2)
+        slot.poll('B',lambda:None,100);slot.poll('A',lambda:None,100)
+        release.set()
+        assert wait_observation(slot,'A',lambda:'new').value=='new'
+    finally:release.set()

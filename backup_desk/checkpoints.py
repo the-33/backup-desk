@@ -6,6 +6,7 @@ The project lock must be held by the caller.
 """
 from __future__ import annotations
 import os, struct, logging, time
+from . import io_diag as diag
 
 LOG=logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ def write_all(f, data):
     view=memoryview(data)
     while view:
         started=time.monotonic()
-        try: n=f.write(view)
+        try: n=diag.call("handle.write", str(getattr(f,"name","?")), f.write, view)
         finally:
             elapsed=time.monotonic()-started
             if elapsed>=2: LOG.warning('Escritura almacenamiento: %.2f s (%s)',elapsed,getattr(f,'name','?'))
@@ -29,7 +30,7 @@ def write_all(f, data):
 def flush(f):
     for name, operation in (('flush',f.flush),('fsync',lambda:os.fsync(f.fileno()))):
         started=time.monotonic()
-        try: operation()
+        try: diag.call("handle."+name, str(getattr(f,"name","?")), operation)
         finally:
             elapsed=time.monotonic()-started
             if elapsed>=2: LOG.warning('%s almacenamiento: %.2f s (%s)',name,elapsed,getattr(f,'name','?'))
